@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
 pub mod realtime;
+mod summary_tracker;
+use summary_tracker::{DailySummaryTracker, FillContrib, FillScalarRow, StrategyContrib, SummaryDelta};
 
 use crate::portable::PortablePaths;
 
@@ -73,10 +75,18 @@ enum OrderWriteCmd {
     Flush(std::sync::mpsc::SyncSender<Result<(), String>>),
 }
 
+type PriorityWriteOp = (
+    Box<dyn FnOnce(&mut Connection) -> Result<SummaryDelta, String> + Send>,
+    std::sync::mpsc::SyncSender<Result<(), String>>,
+);
+
 impl OrderWriteCmd {
     fn has_writes(&self) -> bool {
         match self {
-            Self::Save(_) | Self::SaveFills { .. } | Self::DeleteLocalFills { .. } => true,
+            Self::Save(_)
+            | Self::SaveFills { .. }
+            | Self::DeleteLocalFills { .. }
+            => true,
             #[cfg(test)]
             Self::Batch(cmds) => cmds.iter().any(Self::has_writes),
             Self::Flush(_) => false,
@@ -110,11 +120,17 @@ pub(crate) type AccountFeesCache = (u64, Option<std::collections::HashMap<String
 pub struct DataEngine {
     instance_id: u64,
     pub conn: Mutex<Connection>,
+    /// Dedicated `query_only=ON` reader connection so read queries do not contend with write locks.
+    read_conn: Mutex<Connection>,
     pub paths: PortablePaths,
-    /// Dedicated background writer for `order_history` so terminal-order
-    /// persistence never stalls order execution hot paths while preserving FIFO order.
+    /// Dedicated background single-writer (`deun-db-writer`) for `order_history`, `trade_fills`, and `strategy_records`.
     order_writer: Mutex<std::sync::mpsc::Sender<OrderWriteCmd>>,
+    /// High-priority synchronous lane on `deun-db-writer` drained ahead of normal batches.
+    priority_writer: Mutex<std::sync::mpsc::Sender<PriorityWriteOp>>,
     order_writer_pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Incremental `i128` fixed-point tracker for today's trading summary (commit-then-push).
+    summary_tracker: std::sync::Arc<Mutex<DailySummaryTracker>>,
+    summary_tx: tokio::sync::watch::Sender<(u64, TodayTradingSummary)>,
     /// Serializes blocking fallback SQLite writes when the background writer has disconnected.
     fallback_write_lock: std::sync::Arc<Mutex<()>>,
     pub(crate) account_fees_cache: Mutex<AccountFeesCache>,
@@ -148,10 +164,36 @@ fn collect_batch_cloids(batch: &[OrderWriteCmd], out: &mut Vec<String>) {
     }
 }
 
+fn read_fill_contrib_from_row(row: &rusqlite::Row<'_>) -> Result<FillContrib, rusqlite::Error> {
+    let trade_id: String = row.get(0)?;
+    let client_order_id: String = row.get(1)?;
+    let timestamp: i64 = row.get(2)?;
+    let account_id: String = row.get(3)?;
+    let order_id: String = row.get(4)?;
+    let is_local_i: i64 = row.get(5)?;
+    let price: f64 = row.get(6)?;
+    let quantity: f64 = row.get(7)?;
+    let fee: Option<f64> = row.get(8)?;
+    let fee_currency: String = row.get(9)?;
+    let is_local = is_local_i != 0 || trade_id.starts_with("local:");
+    Ok(FillContrib::from_row(FillScalarRow {
+        trade_id,
+        account_id,
+        client_order_id,
+        order_id,
+        is_local,
+        timestamp,
+        price,
+        quantity,
+        fee,
+        fee_currency: &fee_currency,
+    }))
+}
+
 fn execute_order_write_batch_once(
     conn: &mut Connection,
     batch: &[OrderWriteCmd],
-) -> Result<(), (String, bool)> {
+) -> Result<SummaryDelta, (String, bool)> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| (format!("开启事务失败：{e}"), is_sqlite_busy_or_locked(&e)))?;
@@ -217,9 +259,21 @@ fn execute_order_write_batch_once(
                     is_sqlite_busy_or_locked(&e),
                 )
             })?;
+        let mut sel_local = tx
+            .prepare_cached(
+                "SELECT trade_id, client_order_id, timestamp, account_id, order_id, is_local, price, quantity, fee, fee_currency
+                 FROM trade_fills
+                 WHERE client_order_id = ?1 AND is_local = 1 AND (?2 = '' OR account_id IN ('', ?2))",
+            )
+            .map_err(|e| {
+                (
+                    format!("预编译 trade_fills 本地查询失败：{e}"),
+                    is_sqlite_busy_or_locked(&e),
+                )
+            })?;
         let mut del_local = tx
             .prepare_cached(
-                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id LIKE 'local:%' AND (?2 = '' OR COALESCE(json_extract(payload_json, '$.accountId'), '') IN ('', ?2))",
+                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND is_local = 1 AND (?2 = '' OR account_id IN ('', ?2))",
             )
             .map_err(|e| {
                 (
@@ -227,9 +281,21 @@ fn execute_order_write_batch_once(
                     is_sqlite_busy_or_locked(&e),
                 )
             })?;
+        let mut sel_local_id = tx
+            .prepare_cached(
+                "SELECT trade_id, client_order_id, timestamp, account_id, order_id, is_local, price, quantity, fee, fee_currency
+                 FROM trade_fills
+                 WHERE client_order_id = ?1 AND (trade_id = ?2 OR (?3 != '' AND trade_id = 'local:' || ?3 || ':' || substr(?2, 7))) AND is_local = 1 AND (?3 = '' OR account_id = ?3)",
+            )
+            .map_err(|e| {
+                (
+                    format!("预编译 trade_fills 定向查询失败：{e}"),
+                    is_sqlite_busy_or_locked(&e),
+                )
+            })?;
         let mut del_local_id = tx
             .prepare_cached(
-                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND (trade_id = ?2 OR (?3 != '' AND trade_id = 'local:' || ?3 || ':' || substr(?2, 7))) AND trade_id LIKE 'local:%' AND (?3 = '' OR json_extract(payload_json, '$.accountId') = ?3)",
+                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND (trade_id = ?2 OR (?3 != '' AND trade_id = 'local:' || ?3 || ':' || substr(?2, 7))) AND is_local = 1 AND (?3 = '' OR account_id = ?3)",
             )
             .map_err(|e| {
                 (
@@ -239,7 +305,7 @@ fn execute_order_write_batch_once(
             })?;
         let mut has_real_fill = tx
             .prepare_cached(
-                "SELECT 1 FROM trade_fills WHERE client_order_id = ?1 AND trade_id NOT LIKE 'local:%' AND (?2 = '' OR COALESCE(json_extract(payload_json, '$.accountId'), '') IN ('', ?2)) LIMIT 1",
+                "SELECT 1 FROM trade_fills WHERE client_order_id = ?1 AND is_local = 0 AND (?2 = '' OR account_id IN ('', ?2)) LIMIT 1",
             )
             .map_err(|e| {
                 (
@@ -247,15 +313,34 @@ fn execute_order_write_batch_once(
                     is_sqlite_busy_or_locked(&e),
                 )
             })?;
+        let mut sel_existing_fill = tx
+            .prepare_cached(
+                "SELECT trade_id, client_order_id, timestamp, account_id, order_id, is_local, price, quantity, fee, fee_currency
+                 FROM trade_fills
+                 WHERE trade_id = ?1",
+            )
+            .map_err(|e| {
+                (
+                    format!("预编译 trade_fills 旧行查询失败：{e}"),
+                    is_sqlite_busy_or_locked(&e),
+                )
+            })?;
         let mut ins_fill = tx
             .prepare_cached(
-                "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json, account_id, order_id, is_local, price, quantity, fee, fee_currency)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(trade_id) DO UPDATE SET
                    client_order_id = excluded.client_order_id,
                    exchange_id = excluded.exchange_id,
                    timestamp = excluded.timestamp,
-                   payload_json = excluded.payload_json
+                   payload_json = excluded.payload_json,
+                   account_id = excluded.account_id,
+                   order_id = excluded.order_id,
+                   is_local = excluded.is_local,
+                   price = excluded.price,
+                   quantity = excluded.quantity,
+                   fee = excluded.fee,
+                   fee_currency = excluded.fee_currency
                  WHERE excluded.timestamp >= trade_fills.timestamp",
             )
             .map_err(|e| {
@@ -267,13 +352,21 @@ fn execute_order_write_batch_once(
 
         // Canonicalization is shared with `migrate_schema` via module-level `canonical_fill_trade_id`.
 
+        struct BatchStmts<'a, 'tx> {
+            save_stmt: &'a mut rusqlite::CachedStatement<'tx>,
+            sel_local: &'a mut rusqlite::CachedStatement<'tx>,
+            del_local: &'a mut rusqlite::CachedStatement<'tx>,
+            sel_local_id: &'a mut rusqlite::CachedStatement<'tx>,
+            del_local_id: &'a mut rusqlite::CachedStatement<'tx>,
+            has_real_fill: &'a mut rusqlite::CachedStatement<'tx>,
+            sel_existing_fill: &'a mut rusqlite::CachedStatement<'tx>,
+            ins_fill: &'a mut rusqlite::CachedStatement<'tx>,
+        }
+
         fn apply_cmd(
             cmd: &OrderWriteCmd,
-            save_stmt: &mut rusqlite::CachedStatement<'_>,
-            del_local: &mut rusqlite::CachedStatement<'_>,
-            del_local_id: &mut rusqlite::CachedStatement<'_>,
-            has_real_fill: &mut rusqlite::CachedStatement<'_>,
-            ins_fill: &mut rusqlite::CachedStatement<'_>,
+            stmts: &mut BatchStmts<'_, '_>,
+            delta: &mut SummaryDelta,
         ) -> Result<(), (String, bool)> {
             match cmd {
                 OrderWriteCmd::Save(o) => {
@@ -291,7 +384,8 @@ fn execute_order_write_batch_once(
                         crate::core::types::OrderStatus::Failed => "failed",
                         crate::core::types::OrderStatus::Unresolved => "unresolved",
                     };
-                    save_stmt
+                    stmts
+                        .save_stmt
                         .execute(params![
                             o.client_order_id,
                             o.account_id,
@@ -330,22 +424,38 @@ fn execute_order_write_batch_once(
                             .collect();
                         scoped_accts.sort_unstable();
                         scoped_accts.dedup();
-                        if scoped_accts.is_empty() {
-                            del_local.execute(params![cloid, ""]).map_err(|e| {
+                        let targets: Vec<&str> = if scoped_accts.is_empty() {
+                            vec![""]
+                        } else {
+                            scoped_accts
+                        };
+                        for acct in targets {
+                            {
+                                let rows = stmts
+                                    .sel_local
+                                    .query_map(params![cloid, acct], read_fill_contrib_from_row)
+                                    .map_err(|e| {
+                                        (
+                                            format!("查询待删本地成交({cloid})失败：{e}"),
+                                            is_sqlite_busy_or_locked(&e),
+                                        )
+                                    })?;
+                                for r in rows {
+                                    let contrib = r.map_err(|e| {
+                                        (
+                                            format!("读取待删本地成交({cloid})失败：{e}"),
+                                            is_sqlite_busy_or_locked(&e),
+                                        )
+                                    })?;
+                                    delta.removed_fills.push(contrib);
+                                }
+                            }
+                            stmts.del_local.execute(params![cloid, acct]).map_err(|e| {
                                 (
                                     format!("清理本地成交({cloid})失败：{e}"),
                                     is_sqlite_busy_or_locked(&e),
                                 )
                             })?;
-                        } else {
-                            for acct in scoped_accts {
-                                del_local.execute(params![cloid, acct]).map_err(|e| {
-                                    (
-                                        format!("清理本地成交({cloid})失败：{e}"),
-                                        is_sqlite_busy_or_locked(&e),
-                                    )
-                                })?;
-                            }
                         }
                     }
                     let mut batch_real_accts: std::collections::HashSet<&str> = fills
@@ -368,7 +478,8 @@ fn execute_order_write_batch_once(
                             } else if let Some(&cached) = db_real_cache.get(acct) {
                                 cached
                             } else {
-                                let found = has_real_fill
+                                let found = stmts
+                                    .has_real_fill
                                     .query_row(params![cloid, acct], |_| Ok(()))
                                     .optional()
                                     .map_err(|e| {
@@ -387,15 +498,34 @@ fn execute_order_write_batch_once(
                         } else {
                             batch_real_accts.insert(f.account_id.as_str());
                         }
+                        let old_row = stmts
+                            .sel_existing_fill
+                            .query_row(params![canonical_id], read_fill_contrib_from_row)
+                            .optional()
+                            .map_err(|e| {
+                                (
+                                    format!("查询旧成交({canonical_id})失败：{e}"),
+                                    is_sqlite_busy_or_locked(&e),
+                                )
+                            })?;
                         let payload = serde_json::to_string(f)
                             .map_err(|e| (format!("序列化成交 {canonical_id} 失败：{e}"), false))?;
-                        ins_fill
+                        let fee_cur = f.fee_currency.as_deref().unwrap_or("");
+                        let changed = stmts
+                            .ins_fill
                             .execute(params![
                                 canonical_id,
                                 cloid,
                                 f.exchange_id,
                                 f.timestamp,
-                                payload
+                                payload,
+                                f.account_id,
+                                f.order_id,
+                                if is_local { 1i64 } else { 0i64 },
+                                f.price,
+                                f.quantity,
+                                f.fee,
+                                fee_cur,
                             ])
                             .map_err(|e| {
                                 (
@@ -403,13 +533,40 @@ fn execute_order_write_batch_once(
                                     is_sqlite_busy_or_locked(&e),
                                 )
                             })?;
+                        if changed > 0 {
+                            let new_contrib = FillContrib::from_trade_info(canonical_id, cloid, f);
+                            delta.upserted_fills.push((old_row, new_contrib));
+                        }
                     }
                 }
                 OrderWriteCmd::DeleteLocalFills { account_id, cloid, trade_ids } => {
                     if !cloid.is_empty() {
                         for tid in trade_ids {
                             if tid.starts_with("local:") {
-                                del_local_id.execute(params![cloid, tid, account_id]).map_err(|e| {
+                                {
+                                    let rows = stmts
+                                        .sel_local_id
+                                        .query_map(
+                                            params![cloid, tid, account_id],
+                                            read_fill_contrib_from_row,
+                                        )
+                                        .map_err(|e| {
+                                            (
+                                                format!("定向查询 local trade_fills({cloid}/{tid}) 失败：{e}"),
+                                                is_sqlite_busy_or_locked(&e),
+                                            )
+                                        })?;
+                                    for r in rows {
+                                        let contrib = r.map_err(|e| {
+                                            (
+                                                format!("读取 local trade_fills({cloid}/{tid}) 失败：{e}"),
+                                                is_sqlite_busy_or_locked(&e),
+                                            )
+                                        })?;
+                                        delta.removed_fills.push(contrib);
+                                    }
+                                }
+                                stmts.del_local_id.execute(params![cloid, tid, account_id]).map_err(|e| {
                                     (
                                         format!("定向清理 local trade_fills({cloid}/{tid}) 失败：{e}"),
                                         is_sqlite_busy_or_locked(&e),
@@ -422,7 +579,7 @@ fn execute_order_write_batch_once(
                 #[cfg(test)]
                 OrderWriteCmd::Batch(cmds) => {
                     for inner in cmds {
-                        apply_cmd(inner, save_stmt, del_local, del_local_id, has_real_fill, ins_fill)?;
+                        apply_cmd(inner, stmts, delta)?;
                     }
                 }
                 OrderWriteCmd::Flush(_) => {}
@@ -430,22 +587,45 @@ fn execute_order_write_batch_once(
             Ok(())
         }
 
+        let mut stmts = BatchStmts {
+            save_stmt: &mut save_stmt,
+            sel_local: &mut sel_local,
+            del_local: &mut del_local,
+            sel_local_id: &mut sel_local_id,
+            del_local_id: &mut del_local_id,
+            has_real_fill: &mut has_real_fill,
+            sel_existing_fill: &mut sel_existing_fill,
+            ins_fill: &mut ins_fill,
+        };
+        let mut delta = SummaryDelta::default();
         for cmd in batch {
-            apply_cmd(cmd, &mut save_stmt, &mut del_local, &mut del_local_id, &mut has_real_fill, &mut ins_fill)?;
+            apply_cmd(cmd, &mut stmts, &mut delta)?;
         }
+        drop(save_stmt);
+        drop(sel_local);
+        drop(del_local);
+        drop(sel_local_id);
+        drop(del_local_id);
+        drop(has_real_fill);
+        drop(sel_existing_fill);
+        drop(ins_fill);
+        tx.commit()
+            .map_err(|e| (format!("提交事务失败：{e}"), is_sqlite_busy_or_locked(&e)))?;
+        Ok(delta)
     }
-    tx.commit()
-        .map_err(|e| (format!("提交事务失败：{e}"), is_sqlite_busy_or_locked(&e)))
 }
 
 const ORDER_WRITE_MAX_RETRIES: u32 = 2;
 const ORDER_WRITE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
-fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> Result<(), String> {
+fn execute_order_write_batch(
+    conn: &mut Connection,
+    batch: &[OrderWriteCmd],
+) -> Result<SummaryDelta, String> {
     let mut attempt = 0u32;
     loop {
         match execute_order_write_batch_once(conn, batch) {
-            Ok(()) => return Ok(()),
+            Ok(delta) => return Ok(delta),
             Err((msg, retryable)) if retryable && attempt < ORDER_WRITE_MAX_RETRIES => {
                 attempt += 1;
                 tracing::warn!(
@@ -459,26 +639,32 @@ fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> 
                     batch.len()
                 );
                 let mut first_err: Option<String> = None;
+                let mut combined = SummaryDelta::default();
                 for cmd in batch {
-                    if let Err((single_err, _)) =
-                        execute_order_write_batch_once(conn, std::slice::from_ref(cmd))
-                    {
-                        let mut cloids = Vec::new();
-                        collect_batch_cloids(std::slice::from_ref(cmd), &mut cloids);
-                        if !cloids.is_empty() {
-                            tracing::error!(
-                                "[order_history] dropping isolated order/fill write(s) client_order_ids={:?}: {single_err}",
-                                cloids
-                            );
+                    match execute_order_write_batch_once(conn, std::slice::from_ref(cmd)) {
+                        Ok(d) => {
+                            combined.removed_fills.extend(d.removed_fills);
+                            combined.upserted_fills.extend(d.upserted_fills);
+                            combined.upserted_records.extend(d.upserted_records);
                         }
-                        if first_err.is_none() {
-                            first_err = Some(single_err);
+                        Err((single_err, _)) => {
+                            let mut cloids = Vec::new();
+                            collect_batch_cloids(std::slice::from_ref(cmd), &mut cloids);
+                            if !cloids.is_empty() {
+                                tracing::error!(
+                                    "[order_history] dropping isolated order/fill write(s) client_order_ids={:?}: {single_err}",
+                                    cloids
+                                );
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(single_err);
+                            }
                         }
                     }
                 }
                 return match first_err {
                     Some(e) => Err(e),
-                    None => Ok(()),
+                    None => Ok(combined),
                 };
             }
             Err((msg, _)) => {
@@ -497,16 +683,60 @@ fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> 
     }
 }
 
+struct WriterChannels {
+    batch_tx: std::sync::mpsc::Sender<OrderWriteCmd>,
+    priority_tx: std::sync::mpsc::Sender<PriorityWriteOp>,
+}
+
+fn publish_committed_delta(
+    tracker: &Mutex<DailySummaryTracker>,
+    summary_tx: &tokio::sync::watch::Sender<(u64, TodayTradingSummary)>,
+    delta: SummaryDelta,
+) {
+    if delta.is_empty() {
+        return;
+    }
+    let updated = {
+        let mut guard = crate::core::util::lock_recover(tracker);
+        guard.apply_committed_delta(delta)
+    };
+    if let Some((seq, summary)) = updated {
+        summary_tx.send_replace((seq, summary));
+    }
+}
+
+fn drain_priority_ops(
+    conn: &mut Connection,
+    prio_rx: &std::sync::mpsc::Receiver<PriorityWriteOp>,
+    tracker: &Mutex<DailySummaryTracker>,
+    summary_tx: &tokio::sync::watch::Sender<(u64, TodayTradingSummary)>,
+) {
+    while let Ok((op, ack)) = prio_rx.try_recv() {
+        match op(conn) {
+            Ok(delta) => {
+                publish_committed_delta(tracker, summary_tx, delta);
+                let _ = ack.send(Ok(()));
+            }
+            Err(e) => {
+                let _ = ack.send(Err(e));
+            }
+        }
+    }
+}
+
 fn spawn_order_history_writer(
     db_path: std::path::PathBuf,
     pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    summary_tracker: std::sync::Arc<Mutex<DailySummaryTracker>>,
+    summary_tx: tokio::sync::watch::Sender<(u64, TodayTradingSummary)>,
     #[cfg(test)] writer_started: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
     #[cfg(test)] writer_batches: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
-) -> Result<std::sync::mpsc::Sender<OrderWriteCmd>, String> {
+) -> Result<WriterChannels, String> {
     let (tx, rx) = std::sync::mpsc::channel::<OrderWriteCmd>();
+    let (prio_tx, prio_rx) = std::sync::mpsc::channel::<PriorityWriteOp>();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     match std::thread::Builder::new()
-        .name("deun-order-history".into())
+        .name("deun-db-writer".into())
         .spawn(move || {
             let mut conn = match Connection::open(&db_path) {
                 Ok(c) => c,
@@ -521,6 +751,7 @@ fn spawn_order_history_writer(
                 "PRAGMA busy_timeout=5000;
                  PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=NORMAL;
+                 PRAGMA mmap_size=0;
                  PRAGMA foreign_keys=ON;",
             ) {
                 let msg = format!("[order_history] failed to configure writer pragmas: {e}");
@@ -531,7 +762,17 @@ fn spawn_order_history_writer(
             let _ = ready_tx.send(Ok(()));
             let mut batch: Vec<OrderWriteCmd> = Vec::with_capacity(32);
             let mut pending_err: Option<String> = None;
-            while let Ok(first) = rx.recv() {
+            loop {
+                drain_priority_ops(&mut conn, &prio_rx, &summary_tracker, &summary_tx);
+                let first = match rx.recv_timeout(std::time::Duration::from_millis(2)) {
+                    Ok(cmd) => cmd,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        drain_priority_ops(&mut conn, &prio_rx, &summary_tracker, &summary_tx);
+                        break;
+                    }
+                };
+                drain_priority_ops(&mut conn, &prio_rx, &summary_tracker, &summary_tx);
                 batch.clear();
                 batch.push(first);
                 while batch.len() < 128 {
@@ -624,9 +865,14 @@ fn spawn_order_history_writer(
                 }
                 let has_writes = batch.iter().any(OrderWriteCmd::has_writes);
                 if has_writes {
-                    if let Err(e) = execute_order_write_batch(&mut conn, &batch) {
-                        tracing::error!("[order_history] async batch rolled back: {e}");
-                        pending_err = Some(e);
+                    match execute_order_write_batch(&mut conn, &batch) {
+                        Ok(delta) => {
+                            publish_committed_delta(&summary_tracker, &summary_tx, delta);
+                        }
+                        Err(e) => {
+                            tracing::error!("[order_history] async batch rolled back: {e}");
+                            pending_err = Some(e);
+                        }
                     }
                 }
                 let mut delivered = false;
@@ -647,7 +893,10 @@ fn spawn_order_history_writer(
         })
     {
         Ok(_) => match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(tx),
+            Ok(Ok(())) => Ok(WriterChannels {
+                batch_tx: tx,
+                priority_tx: prio_tx,
+            }),
             Ok(Err(e)) => Err(e),
             Err(e) => {
                 let msg = format!("[order_history] writer startup handshake failed: {e}");
@@ -727,7 +976,7 @@ pub(crate) fn canonical_fill_trade_id(f: &crate::core::types::TradeInfo, cloid: 
     base
 }
 
-const LATEST_SCHEMA_VERSION: i64 = 2;
+const LATEST_SCHEMA_VERSION: i64 = 3;
 
 fn table_has_column(conn: &rusqlite::Connection, table: &str, col: &str) -> Result<bool, rusqlite::Error> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
@@ -822,7 +1071,114 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error
     if cur < 2 {
         migrate_trade_fills_canonical_pk(conn)?;
     }
+    if cur < 3 {
+        migrate_trade_fills_v3_scalar_columns(conn)?;
+    }
     migrate_order_history_scalar_columns(conn)?;
+    Ok(())
+}
+
+/// Schema v3 migration: add scalar columns on `trade_fills` (`account_id`, `order_id`,
+/// `is_local`, `price`, `quantity`, `fee`, `fee_currency`) and backfill existing rows in
+/// resumable 5000-row batches tracked by `settings.trade_fills_v3_backfill_last_rowid`.
+fn migrate_trade_fills_v3_scalar_columns(
+    conn: &mut Connection,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for stmt in [
+        "ALTER TABLE trade_fills ADD COLUMN account_id TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE trade_fills ADD COLUMN order_id TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE trade_fills ADD COLUMN is_local INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE trade_fills ADD COLUMN price REAL NOT NULL DEFAULT 0.0;",
+        "ALTER TABLE trade_fills ADD COLUMN quantity REAL NOT NULL DEFAULT 0.0;",
+        "ALTER TABLE trade_fills ADD COLUMN fee REAL;",
+        "ALTER TABLE trade_fills ADD COLUMN fee_currency TEXT NOT NULL DEFAULT '';",
+    ] {
+        match conn.execute_batch(stmt) {
+            Ok(()) => {}
+            Err(e) if e.to_string().to_ascii_lowercase().contains("duplicate column") => {}
+            Err(e) => return Err(Box::new(e)),
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_trade_fills_cloid_local_acct
+         ON trade_fills(client_order_id, is_local, account_id);",
+    )?;
+
+    let mut last_rowid: i64 = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'trade_fills_v3_backfill_last_rowid'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+
+    const BACKFILL_BATCH: i64 = 5000;
+    loop {
+        let rows: Vec<(i64, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, trade_id, payload_json
+                 FROM trade_fills
+                 WHERE rowid > ?1
+                 ORDER BY rowid ASC
+                 LIMIT ?2",
+            )?;
+            let mapped = stmt.query_map(params![last_rowid, BACKFILL_BATCH], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let batch_max_rowid = rows.last().map(|r| r.0).unwrap_or(last_rowid);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut upd = tx.prepare(
+                "UPDATE trade_fills
+                 SET account_id = ?1,
+                     order_id = ?2,
+                     is_local = ?3,
+                     price = ?4,
+                     quantity = ?5,
+                     fee = ?6,
+                     fee_currency = ?7
+                 WHERE rowid = ?8",
+            )?;
+            for (rowid, trade_id, payload_json) in rows {
+                let is_local = if trade_id.starts_with("local:") { 1i64 } else { 0i64 };
+                if let Ok(fill) = serde_json::from_str::<crate::core::types::TradeInfo>(&payload_json) {
+                    let fee_cur = fill.fee_currency.as_deref().unwrap_or("");
+                    upd.execute(params![
+                        fill.account_id,
+                        fill.order_id,
+                        is_local,
+                        fill.price,
+                        fill.quantity,
+                        fill.fee,
+                        fee_cur,
+                        rowid,
+                    ])?;
+                } else {
+                    upd.execute(params!["", "", is_local, 0.0f64, 0.0f64, Option::<f64>::None, "", rowid])?;
+                }
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO settings(key, value)
+             VALUES ('trade_fills_v3_backfill_last_rowid', ?1)",
+            params![batch_max_rowid.to_string()],
+        )?;
+        tx.commit()?;
+        last_rowid = batch_max_rowid;
+    }
+
+    conn.execute_batch("PRAGMA user_version = 3;")?;
     Ok(())
 }
 
@@ -923,6 +1279,7 @@ impl DataEngine {
             "PRAGMA busy_timeout=5000;
              PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             PRAGMA mmap_size=0;
              PRAGMA foreign_keys=ON;",
         )?;
         conn.execute_batch(
@@ -1000,7 +1357,14 @@ impl DataEngine {
                client_order_id TEXT NOT NULL,
                exchange_id TEXT NOT NULL,
                timestamp INTEGER NOT NULL,
-               payload_json TEXT NOT NULL
+               payload_json TEXT NOT NULL,
+               account_id TEXT NOT NULL DEFAULT '',
+               order_id TEXT NOT NULL DEFAULT '',
+               is_local INTEGER NOT NULL DEFAULT 0,
+               price REAL NOT NULL DEFAULT 0.0,
+               quantity REAL NOT NULL DEFAULT 0.0,
+               fee REAL,
+               fee_currency TEXT NOT NULL DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS idx_trade_fills_ts ON trade_fills(timestamp DESC);
              CREATE INDEX IF NOT EXISTS idx_trade_fills_cloid ON trade_fills(client_order_id);",
@@ -1010,22 +1374,36 @@ impl DataEngine {
         let writer_started = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
         #[cfg(test)]
         let writer_batches = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let read_conn = Connection::open(&paths.db_path)?;
+        read_conn.execute_batch(
+            "PRAGMA query_only=ON;
+             PRAGMA busy_timeout=5000;
+             PRAGMA mmap_size=0;",
+        )?;
         let order_writer_pending =
             std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let order_writer = Mutex::new(spawn_order_history_writer(
+        let summary_tracker = std::sync::Arc::new(Mutex::new(DailySummaryTracker::default()));
+        let (summary_tx, _) = tokio::sync::watch::channel((0u64, TodayTradingSummary::default()));
+        let channels = spawn_order_history_writer(
             paths.db_path.clone(),
             std::sync::Arc::clone(&order_writer_pending),
+            std::sync::Arc::clone(&summary_tracker),
+            summary_tx.clone(),
             #[cfg(test)]
             std::sync::Arc::clone(&writer_started),
             #[cfg(test)]
             std::sync::Arc::clone(&writer_batches),
-        )?);
+        )?;
         Ok(Self {
             instance_id: NEXT_DATA_ENGINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             conn: Mutex::new(conn),
+            read_conn: Mutex::new(read_conn),
             paths,
-            order_writer,
+            order_writer: Mutex::new(channels.batch_tx),
+            priority_writer: Mutex::new(channels.priority_tx),
             order_writer_pending,
+            summary_tracker,
+            summary_tx,
             fallback_write_lock: std::sync::Arc::new(Mutex::new(())),
             account_fees_cache: Mutex::new((0, None)),
             #[cfg(test)]
@@ -1044,25 +1422,106 @@ impl DataEngine {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Checkpoint and truncate the SQLite WAL file without panicking.
+    pub(crate) fn read_lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.read_conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Subscribe to commit-then-push `(seq, TodayTradingSummary)` updates.
+    #[allow(dead_code)]
+    pub fn subscribe_today_summary(
+        &self,
+    ) -> tokio::sync::watch::Receiver<(u64, TodayTradingSummary)> {
+        self.summary_tx.subscribe()
+    }
+
+    /// Execute a high-priority synchronous write closure on `deun-db-writer` ahead of batch backlog.
+    fn exec_priority_sync(
+        &self,
+        op: impl FnOnce(&mut Connection) -> Result<SummaryDelta, String> + Send + 'static,
+    ) -> Result<(), String> {
+        let tx = {
+            let guard = crate::core::util::lock_recover(&self.priority_writer);
+            guard.clone()
+        };
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        tx.send((Box::new(op), ack_tx))
+            .map_err(|_| "数据库单写线程已断开".to_string())?;
+        ack_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|e| format!("数据库高优先级写入超时：{e}"))?
+    }
+
+    /// Bounded 5-step shutdown sequence:
+    /// 1) Flush `deun-db-writer`,
+    /// 2) Drain `read_conn` (up to 1.5s),
+    /// 3) Retry `PRAGMA wal_checkpoint(TRUNCATE)` up to 3 × 300ms,
+    /// 4) Fallback to `PRAGMA wal_checkpoint(PASSIVE)` if still busy,
+    /// 5) Log final state without panicking.
+    pub fn shutdown_bounded(&self) {
+        if let Err(e) = self.flush_order_history() {
+            tracing::error!("[shutdown] flush_order_history failed: {e}");
+        }
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        loop {
+            if let Ok(_rguard) = self.read_conn.try_lock() {
+                break;
+            }
+            if std::time::Instant::now() >= drain_deadline {
+                tracing::warn!("[shutdown] read_conn drain exceeded 1.5s; proceeding to WAL checkpoint");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        self.checkpoint_wal();
+    }
+
+    /// Checkpoint and truncate the SQLite WAL file with 3×300ms TRUNCATE retries + PASSIVE fallback.
     pub fn checkpoint_wal(&self) {
         let conn = self.lock();
-        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        }) {
-            Ok((busy, log, checkpointed)) => {
-                if busy != 0 || checkpointed < log {
+        let mut truncated = false;
+        for attempt in 1..=3u32 {
+            match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            }) {
+                Ok((busy, log, checkpointed)) => {
+                    if busy == 0 && checkpointed >= log {
+                        truncated = true;
+                        break;
+                    }
                     tracing::warn!(
-                        "[data_engine] wal_checkpoint(TRUNCATE) incomplete: busy={busy}, log={log}, checkpointed={checkpointed}"
+                        "[data_engine] wal_checkpoint(TRUNCATE) attempt {attempt}/3 incomplete: busy={busy}, log={log}, checkpointed={checkpointed}"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "[data_engine] wal_checkpoint(TRUNCATE) attempt {attempt}/3 failed: {e}"
                     );
                 }
             }
-            Err(e) => {
-                tracing::warn!("[data_engine] wal_checkpoint(TRUNCATE) failed: {e}");
+            if attempt < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        }
+        if !truncated {
+            match conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            }) {
+                Ok((busy, log, checkpointed)) => {
+                    tracing::info!(
+                        "[data_engine] wal_checkpoint(PASSIVE) fallback result: busy={busy}, log={log}, checkpointed={checkpointed}"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!("[data_engine] wal_checkpoint(PASSIVE) fallback failed: {e}");
+                }
             }
         }
     }
@@ -1190,7 +1649,7 @@ impl DataEngine {
                     match Connection::open(&db_path) {
                         Ok(mut conn) => {
                             let _ = conn.execute_batch(
-                                "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+                                "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON;",
                             );
                             if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
                                 tracing::error!(
@@ -1456,33 +1915,37 @@ impl DataEngine {
         }
     }
 
-    /// Persist (upsert) one closed strategy round into `strategy_records`.
+    /// Persist (upsert) one closed strategy round into `strategy_records` via the single writer.
     pub fn save_strategy_record(&self, rec: &StrategyRecord) -> Result<(), String> {
-        let conn = self.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO strategy_records(
-               id, strategy_id, strategy_kind, symbol, exchange_a, exchange_b,
-               opened_at, closed_at, notional_usd, fee_usd, net_pnl_usd,
-               return_pct, close_reason
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                rec.id,
-                rec.strategy_id,
-                rec.strategy_kind,
-                rec.symbol,
-                rec.exchange_a,
-                rec.exchange_b,
-                rec.opened_at,
-                rec.closed_at,
-                rec.notional_usd,
-                rec.fee_usd,
-                rec.net_pnl_usd,
-                rec.return_pct,
-                rec.close_reason,
-            ],
-        )
-        .map_err(|e| format!("保存策略盈亏记录失败：{e}"))?;
-        Ok(())
+        let rec_owned = rec.clone();
+        self.exec_priority_sync(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO strategy_records(
+                   id, strategy_id, strategy_kind, symbol, exchange_a, exchange_b,
+                   opened_at, closed_at, notional_usd, fee_usd, net_pnl_usd,
+                   return_pct, close_reason
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    rec_owned.id,
+                    rec_owned.strategy_id,
+                    rec_owned.strategy_kind,
+                    rec_owned.symbol,
+                    rec_owned.exchange_a,
+                    rec_owned.exchange_b,
+                    rec_owned.opened_at,
+                    rec_owned.closed_at,
+                    rec_owned.notional_usd,
+                    rec_owned.fee_usd,
+                    rec_owned.net_pnl_usd,
+                    rec_owned.return_pct,
+                    rec_owned.close_reason,
+                ],
+            )
+            .map_err(|e| format!("保存策略盈亏记录失败：{e}"))?;
+            let mut delta = SummaryDelta::default();
+            delta.upserted_records.push(StrategyContrib::from_record(&rec_owned));
+            Ok(delta)
+        })
     }
 
     /// Load up to `limit` most recently closed strategy records (newest first).
@@ -1528,128 +1991,28 @@ impl DataEngine {
             .map_err(|e| format!("读取策略盈亏记录后台任务异常：{e}"))?
     }
 
-    /// Aggregate full-day trading summary from `trade_fills` and `strategy_records`
-    /// starting at local midnight `start_ms` (eliminating frontend `limit: 200` truncation).
+    /// Aggregate full-day trading summary starting at local midnight `start_ms`.
+    /// Uses O(1) incremental [`DailySummaryTracker`] when hydrated for `start_ms`,
+    /// cold-hydrating via `read_conn` (`query_only=ON`) on first call or day rollover.
     pub fn get_today_trading_summary(&self, start_ms: i64) -> Result<TodayTradingSummary, String> {
         if let Err(e) = self.flush_order_history() {
             tracing::warn!("[today_summary] 查询前刷盘失败，继续读取已落库记录：{e}");
         }
-        let conn = self.lock();
-        let mut out = TodayTradingSummary::default();
-
-        // 1) Closed strategy rounds & rescues since `start_ms`
         {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT net_pnl_usd, close_reason FROM strategy_records WHERE closed_at >= ?1",
-                )
-                .map_err(|e| format!("查询今日策略盈亏汇总失败：{e}"))?;
-            let rows = stmt
-                .query_map(params![start_ms], |r| {
-                    Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(|e| format!("读取今日策略盈亏汇总失败：{e}"))?;
-            for row in rows {
-                let (pnl, reason) = row.map_err(|e| format!("解析策略盈亏行失败：{e}"))?;
-                if pnl.is_finite() {
-                    out.realized_pnl_usd += pnl;
-                }
-                if matches!(reason.as_str(), "orphan_flatten" | "imbalance_reconcile") {
-                    out.rescue_count += 1;
-                } else {
-                    out.round_count += 1;
-                }
+            let guard = crate::core::util::lock_recover(&self.summary_tracker);
+            if guard.matches_day(start_ms) {
+                return Ok(guard.snapshot());
             }
         }
-
-        // 2) Full-day fills since `start_ms` (indexed on `timestamp`)
-        // W2-1: Deduplicate residual `local:*` synthetic fills whenever a real exchange
-        // fill already exists for the same `(account_id, order_id)` or `(account_id, client_order_id)`.
-        {
-            let mut stmt = conn
-                .prepare("SELECT client_order_id, payload_json FROM trade_fills WHERE timestamp >= ?1")
-                .map_err(|e| format!("查询今日成交汇总失败：{e}"))?;
-            let rows = stmt
-                .query_map(params![start_ms], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(|e| format!("读取今日成交汇总失败：{e}"))?;
-            let mut parsed_fills: Vec<(String, crate::core::types::TradeInfo)> = Vec::new();
-            let mut real_by_oid: std::collections::HashSet<(String, String)> =
-                std::collections::HashSet::new();
-            let mut real_by_cloid: std::collections::HashSet<(String, String)> =
-                std::collections::HashSet::new();
-            for row in rows {
-                let (row_cloid, json_str) =
-                    row.map_err(|e| format!("解析成交 JSON 行失败：{e}"))?;
-                let fill = match serde_json::from_str::<crate::core::types::TradeInfo>(&json_str) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        tracing::warn!("[today_summary] 跳过无法解析的成交记录 JSON：{e}");
-                        continue;
-                    }
-                };
-                if !fill.trade_id.starts_with("local:") {
-                    if !fill.order_id.is_empty() {
-                        real_by_oid.insert((fill.account_id.clone(), fill.order_id.clone()));
-                    }
-                    if !fill.client_order_id.is_empty() {
-                        real_by_cloid.insert((fill.account_id.clone(), fill.client_order_id.clone()));
-                    }
-                    if !row_cloid.is_empty() {
-                        real_by_cloid.insert((fill.account_id.clone(), row_cloid.clone()));
-                    }
-                }
-                parsed_fills.push((row_cloid, fill));
-            }
-            for (row_cloid, fill) in parsed_fills {
-                if fill.trade_id.starts_with("local:") {
-                    let dup_oid = !fill.order_id.is_empty()
-                        && real_by_oid.contains(&(fill.account_id.clone(), fill.order_id.clone()));
-                    let dup_cloid = (!fill.client_order_id.is_empty()
-                        && real_by_cloid
-                            .contains(&(fill.account_id.clone(), fill.client_order_id.clone())))
-                        || (!row_cloid.is_empty()
-                            && real_by_cloid.contains(&(fill.account_id.clone(), row_cloid)));
-                    if dup_oid || dup_cloid {
-                        continue;
-                    }
-                }
-                out.fill_count += 1;
-                let notional = if fill.price.is_finite() && fill.quantity.is_finite() {
-                    (fill.price * fill.quantity).abs()
-                } else {
-                    0.0
-                };
-                out.volume_usd += notional;
-                let cur_upper = fill
-                    .fee_currency
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_uppercase();
-                let is_usd_pegged = matches!(
-                    cur_upper.as_str(),
-                    "" | "USD" | "USDC" | "USDT" | "USDG" | "AUSD"
-                );
-                match fill.fee {
-                    Some(f) if f.is_finite() && is_usd_pegged => {
-                        out.total_fee_usd += f;
-                        out.fee_known_count += 1;
-                        out.fee_known_volume_usd += notional;
-                    }
-                    Some(f) if f.is_finite() => {
-                        // Non-USD fee currency (e.g. ETH/BTC): count as missing from USD fee sum.
-                        out.fee_missing_count += 1;
-                    }
-                    _ => {
-                        out.fee_missing_count += 1;
-                    }
-                }
-            }
+        let rconn = self.read_lock();
+        let mut guard = crate::core::util::lock_recover(&self.summary_tracker);
+        if guard.matches_day(start_ms) {
+            return Ok(guard.snapshot());
         }
-
-        Ok(out)
+        let snap = guard.hydrate(&rconn, start_ms)?;
+        let seq = guard.snapshot_with_seq().0;
+        self.summary_tx.send_replace((seq, snap.clone()));
+        Ok(snap)
     }
 
     /// Async wrapper around [`Self::get_today_trading_summary`] on Tokio's blocking pool.
@@ -1933,7 +2296,14 @@ mod writer_tx_tests {
                     client_order_id TEXT NOT NULL,
                     exchange_id TEXT NOT NULL,
                     timestamp INTEGER NOT NULL,
-                    payload_json TEXT NOT NULL
+                    payload_json TEXT NOT NULL,
+                    account_id TEXT NOT NULL DEFAULT '',
+                    order_id TEXT NOT NULL DEFAULT '',
+                    is_local INTEGER NOT NULL DEFAULT 0,
+                    price REAL NOT NULL DEFAULT 0.0,
+                    quantity REAL NOT NULL DEFAULT 0.0,
+                    fee REAL,
+                    fee_currency TEXT NOT NULL DEFAULT ''
                 );",
             )
             .expect("recreate trade_fills");
@@ -1954,7 +2324,15 @@ mod writer_tx_tests {
         // SQLite cannot open a directory path as a database file.
         let started = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
         let batches = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
-        let res = spawn_order_history_writer(dir.clone(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)), started, batches);
+        let (stx, _) = tokio::sync::watch::channel((0u64, TodayTradingSummary::default()));
+        let res = spawn_order_history_writer(
+            dir.clone(),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            std::sync::Arc::new(Mutex::new(DailySummaryTracker::default())),
+            stx,
+            started,
+            batches,
+        );
         assert!(res.is_err(), "writer must fail fast when SQLite cannot open db_path");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2963,5 +3341,141 @@ mod writer_tx_tests {
         assert!((summary.realized_pnl_usd - 10.0).abs() < 1e-6);
         assert_eq!(summary.round_count, 1);
         assert_eq!(summary.rescue_count, 1);
+    }
+
+    #[test]
+    fn pr3_v3_migration_incremental_tracker_and_shutdown_bounded() {
+        let dir = std::env::temp_dir().join(format!("deun-pr3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = TempDirGuard(dir.clone());
+        let db_path = dir.join("pr3.db");
+
+        // Seed a schema v2 database without v3 scalar columns on trade_fills.
+        let midnight_ms = 1_700_000_000_000i64;
+        {
+            let conn = Connection::open(&db_path).expect("seed v2 db");
+            conn.execute_batch(
+                "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE trade_fills(
+                   trade_id TEXT PRIMARY KEY,
+                   client_order_id TEXT NOT NULL,
+                   exchange_id TEXT NOT NULL,
+                   timestamp INTEGER NOT NULL,
+                   payload_json TEXT NOT NULL
+                 );
+                 PRAGMA user_version = 2;",
+            )
+            .expect("seed v2 schema");
+            let fill = crate::core::types::TradeInfo {
+                trade_id: "t-v2".to_string(),
+                order_id: "oid-v2".to_string(),
+                client_order_id: "cloid-v2".to_string(),
+                account_id: "acc-v2".to_string(),
+                exchange_id: "hyperliquid".to_string(),
+                symbol: "BTC".to_string(),
+                side: "buy".to_string(),
+                price: 50_000.0,
+                quantity: 0.2,
+                fee: Some(5.0),
+                fee_currency: Some("USDC".to_string()),
+                timestamp: midnight_ms + 100,
+            };
+            conn.execute(
+                "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    "hyperliquid:acc-v2:t-v2",
+                    "cloid-v2",
+                    "hyperliquid",
+                    midnight_ms + 100,
+                    serde_json::to_string(&fill).unwrap()
+                ],
+            )
+            .expect("seed v2 fill");
+        }
+
+        let paths = PortablePaths {
+            db_path,
+            log_dir: dir.join("logs"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+            data_dir: dir.clone(),
+            root: dir.clone(),
+        };
+        let db = DataEngine::open(paths).expect("open migrates to v3");
+        let uv: i64 = db.read_lock().query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(uv, 3);
+
+        // Cold hydrate picks up backfilled v2 row
+        let s1 = db.get_today_trading_summary(midnight_ms).expect("hydrate");
+        assert_eq!(s1.fill_count, 1);
+        assert!((s1.volume_usd - 10_000.0).abs() < 1e-6);
+        assert!((s1.total_fee_usd - 5.0).abs() < 1e-6);
+
+        // Incremental local -> real replacement + strategy record via single writer
+        let local_fill = crate::core::types::TradeInfo {
+            trade_id: "local:cloid-inc".to_string(),
+            order_id: "oid-inc".to_string(),
+            client_order_id: "cloid-inc".to_string(),
+            account_id: "acc-v2".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            symbol: "ETH".to_string(),
+            side: "buy".to_string(),
+            price: 2_000.0,
+            quantity: 1.0,
+            fee: Some(1.0),
+            fee_currency: Some("USDC".to_string()),
+            timestamp: midnight_ms + 200,
+        };
+        db.save_trade_fills("cloid-inc", false, &[local_fill]);
+        let s2 = db.get_today_trading_summary(midnight_ms).expect("after local");
+        assert_eq!(s2.fill_count, 2);
+        assert!((s2.volume_usd - 12_000.0).abs() < 1e-6);
+
+        let real_fill = crate::core::types::TradeInfo {
+            trade_id: "r-inc".to_string(),
+            order_id: "oid-inc".to_string(),
+            client_order_id: "cloid-inc".to_string(),
+            account_id: "acc-v2".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            symbol: "ETH".to_string(),
+            side: "buy".to_string(),
+            price: 2_050.0,
+            quantity: 1.0,
+            fee: Some(1.25),
+            fee_currency: Some("USDC".to_string()),
+            timestamp: midnight_ms + 250,
+        };
+        db.save_trade_fills("cloid-inc", true, &[real_fill]);
+        db.save_strategy_record(&StrategyRecord {
+            id: "rec-inc".to_string(),
+            strategy_id: "strat-1".to_string(),
+            strategy_kind: "spread".to_string(),
+            symbol: "ETH".to_string(),
+            exchange_a: "hyperliquid".to_string(),
+            exchange_b: "lighter".to_string(),
+            opened_at: midnight_ms + 150,
+            closed_at: midnight_ms + 300,
+            notional_usd: 2_050.0,
+            fee_usd: 1.25,
+            net_pnl_usd: 7.5,
+            return_pct: 0.36,
+            close_reason: "take_profit".to_string(),
+        })
+        .expect("save strategy record");
+
+        let s3 = db.get_today_trading_summary(midnight_ms).expect("after real + rec");
+        assert_eq!(s3.fill_count, 2);
+        assert!((s3.volume_usd - 12_050.0).abs() < 1e-6);
+        assert!((s3.total_fee_usd - 6.25).abs() < 1e-6);
+        assert!((s3.realized_pnl_usd - 7.5).abs() < 1e-6);
+        assert_eq!(s3.round_count, 1);
+
+        db.shutdown_bounded();
     }
 }

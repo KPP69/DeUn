@@ -535,14 +535,7 @@ pub fn run() {
                     // H3: flush queued terminal orders & trade fills to SQLite
                     // and checkpoint WAL before process exit (skip WAL checkpoint
                     // if flush timed out/failed to avoid blocking on active writer).
-                    match tauri::async_runtime::block_on(
-                        state.db.flush_order_history_async(),
-                    ) {
-                        Ok(()) => state.db.checkpoint_wal(),
-                        Err(e) => {
-                            tracing::error!("[shutdown] flush_order_history failed, skipping checkpoint_wal: {e}");
-                        }
-                    }
+                    state.db.shutdown_bounded();
                     crate::logging::flush_best_effort(Duration::from_millis(200));
                 }
             }
