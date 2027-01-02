@@ -197,6 +197,73 @@ fn parse_order_books(v: &Value) -> Result<Vec<(String, u64)>, String> {
     Ok(out)
 }
 
+/// Validate a `GET /api/v1/apikeys` response against the local signer's expected
+/// `(api_key_index, key_type, public_key)`. Fail-closed: rejects revoked ECDSA
+/// sentinel (`0x02` + 64 zero chars), empty/all-zero keys, missing slot,
+/// `key_type` mismatch, or case-insensitive public-key mismatch.
+pub(crate) fn verify_apikeys_response(
+    v: &Value,
+    expected_api_key_index: i32,
+    expected_key_type: u8,
+    expected_public_key: &str,
+) -> Result<(), String> {
+    let list = v
+        .get("api_keys")
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| "Lighter /api/v1/apikeys 响应缺少 api_keys 列表".to_string())?;
+    let entry = list
+        .iter()
+        .find(|item| item.get("api_key_index").and_then(|n| n.as_i64()) == Some(i64::from(expected_api_key_index)))
+        .ok_or_else(|| {
+            format!("Lighter 链上未找到 API Key #{expected_api_key_index}，已阻断下单")
+        })?;
+
+    let raw_pk = entry
+        .get("public_key")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let stripped_pk = raw_pk
+        .strip_prefix("0x")
+        .or_else(|| raw_pk.strip_prefix("0X"))
+        .unwrap_or(raw_pk);
+    let revoked_stripped = super::sign::REVOKED_ECDSA_PUBLIC_KEY
+        .strip_prefix("0x")
+        .unwrap_or(super::sign::REVOKED_ECDSA_PUBLIC_KEY);
+    if stripped_pk.eq_ignore_ascii_case(revoked_stripped) {
+        return Err(format!(
+            "Lighter API Key #{expected_api_key_index} 已被吊销（revoked sentinel），已阻断下单"
+        ));
+    }
+    if stripped_pk.is_empty() || stripped_pk.bytes().all(|b| b == b'0') {
+        return Err(format!(
+            "Lighter API Key #{expected_api_key_index} 公钥为空或全零，已阻断下单"
+        ));
+    }
+
+    let remote_key_type = entry.get("key_type").and_then(|k| k.as_u64());
+    match (expected_key_type, remote_key_type) {
+        (super::sign::KEY_TYPE_ECDSA, Some(1)) => {}
+        (super::sign::KEY_TYPE_SCHNORR_LEGACY, Some(0) | None) => {}
+        (_, actual) => {
+            return Err(format!(
+                "Lighter API Key #{expected_api_key_index} 密钥类型不匹配（本地 key_type={expected_key_type}，链上={actual:?}），已阻断下单"
+            ));
+        }
+    }
+
+    let expected_stripped = expected_public_key
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| expected_public_key.trim().strip_prefix("0X"))
+        .unwrap_or(expected_public_key.trim());
+    if !stripped_pk.eq_ignore_ascii_case(expected_stripped) {
+        return Err(format!(
+            "Lighter API Key #{expected_api_key_index} 公钥与链上注册不匹配，已阻断下单"
+        ));
+    }
+    Ok(())
+}
 
 impl LighterAdapter {
     pub(crate) fn publish_live(&self, _source: &str) {
@@ -789,7 +856,69 @@ impl ExchangeAdapter for LighterAdapter {
 
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
+        self.readonly_connected.store(true, Ordering::SeqCst);
+        if self.signer.is_legacy_schnorr() {
+            self.log(
+                "warn",
+                format!(
+                    "[Auth] {} 当前使用旧版 40 字节 Schnorr API Key（key_type=0），将于 2027-01-15 停用，请尽快切换为 32 字节 ECDSA Key（key_type=1）",
+                    self.account_tag()
+                ),
+            );
+        }
         let rest_base = self.network.rest_base();
+        // Startup fail-closed `/api/v1/apikeys` verification: read-only stays connected
+        // even if the trading key is revoked or mismatched, while writes stay blocked.
+        let apikeys_url = format!(
+            "{rest_base}/api/v1/apikeys?account_index={}&api_key_index={}",
+            self.account_index, self.api_key_index
+        );
+        match self.acquire_rest_budget(RequestPriority::Normal) {
+            Ok(()) => {
+                match crate::venues::common::get_json_with_cooldown(
+                    &self.http(),
+                    &apikeys_url,
+                    &self.cool_down,
+                    self.name(),
+                    false,
+                )
+                .await
+                {
+                    Ok(v) => {
+                        match verify_apikeys_response(
+                            &v,
+                            self.api_key_index,
+                            self.signer.key_type(),
+                            &self.signer.public_key_hex(),
+                        ) {
+                            Ok(()) => {
+                                self.set_trading_ready(true, None);
+                            }
+                            Err(reason) => {
+                                self.set_trading_ready(false, Some(reason.clone()));
+                                self.log(
+                                    "error",
+                                    format!("[Auth] {} {reason}（只读行情与账户监控保持连接）", self.account_tag()),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let reason = format!("Lighter 启动校验 /api/v1/apikeys 失败（{e}），已阻断下单");
+                        self.set_trading_ready(false, Some(reason.clone()));
+                        self.log(
+                            "warn",
+                            format!("[Auth] {} {reason}（只读行情与账户监控保持连接）", self.account_tag()),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                let reason = format!("Lighter 启动校验 /api/v1/apikeys 触发限流（{e}），已阻断下单");
+                self.set_trading_ready(false, Some(reason.clone()));
+                self.log("warn", format!("[Auth] {} {reason}", self.account_tag()));
+            }
+        }
         let venue_name = self.name().to_string();
         let precision_cache = std::sync::Arc::clone(&self.precision);
         let http_prec = self.http();
@@ -854,6 +983,8 @@ impl ExchangeAdapter for LighterAdapter {
     async fn disconnect(&self) -> VenueResult<()> {
         crate::venues::common::rest_poll_clear(&format!("{}:{}", self.id, self.account_id));
         self.running.store(false, Ordering::SeqCst);
+        self.readonly_connected.store(false, Ordering::SeqCst);
+        self.set_trading_ready(false, Some("Lighter 账户已断开连接".to_string()));
         super::account_ws::clear_ws_account_state(&self.account_id);
         self.wake.notify_waiters();
         self.stop.notify_waiters();
@@ -1004,7 +1135,7 @@ mod tests {
             4,
             Arc::new(
                 crate::venues::lighter::sign::LighterSigner::new(
-                    304,
+                    LighterNetwork::Mainnet,
                     4,
                     0,
                     format!("0x{}", "11".repeat(40)),
@@ -1672,4 +1803,129 @@ mod tests {
         assert!(crate::venues::hyperliquid::ENTROPY.capabilities().fast_cancel);
     }
 
+
+    #[test]
+    fn verify_apikeys_response_accepts_matching_ecdsa_and_rejects_revoked_or_mismatched() {
+        let sk = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+        let signer = crate::venues::lighter::sign::LighterSigner::new(
+            LighterNetwork::Mainnet,
+            4,
+            42,
+            sk.to_string(),
+        )
+        .unwrap();
+        let addr = signer.public_key_hex();
+
+        // 1. Exact EIP-55 match passes
+        let ok_resp = serde_json::json!({
+            "code": 200,
+            "api_keys": [{ "api_key_index": 4, "key_type": 1, "public_key": addr }]
+        });
+        assert!(verify_apikeys_response(&ok_resp, 4, 1, &addr).is_ok());
+
+        // 2. Case-insensitive match passes
+        let lower_resp = serde_json::json!({
+            "code": 200,
+            "api_keys": [{ "api_key_index": 4, "key_type": 1, "public_key": addr.to_ascii_lowercase() }]
+        });
+        assert!(verify_apikeys_response(&lower_resp, 4, 1, &addr).is_ok());
+
+        // 3. Revoked sentinel "0x02" + 64*'0' is rejected fail-closed
+        let revoked_resp = serde_json::json!({
+            "code": 200,
+            "api_keys": [{
+                "api_key_index": 4,
+                "key_type": 1,
+                "public_key": crate::venues::lighter::sign::REVOKED_ECDSA_PUBLIC_KEY
+            }]
+        });
+        let err = verify_apikeys_response(&revoked_resp, 4, 1, &addr).unwrap_err();
+        assert!(err.contains("吊销"), "{err}");
+
+        // 4. Robinhood address mismatch on Mainnet is rejected
+        let rh_signer = crate::venues::lighter::sign::LighterSigner::new(
+            LighterNetwork::Robinhood,
+            4,
+            42,
+            sk.to_string(),
+        )
+        .unwrap();
+        let mismatch_resp = serde_json::json!({
+            "code": 200,
+            "api_keys": [{
+                "api_key_index": 4,
+                "key_type": 1,
+                "public_key": rh_signer.public_key_hex()
+            }]
+        });
+        let err = verify_apikeys_response(&mismatch_resp, 4, 1, &addr).unwrap_err();
+        assert!(err.contains("不匹配"), "{err}");
+
+        // 5. key_type mismatch (0 vs 1) is rejected
+        let wrong_type = serde_json::json!({
+            "code": 200,
+            "api_keys": [{ "api_key_index": 4, "key_type": 0, "public_key": addr }]
+        });
+        assert!(verify_apikeys_response(&wrong_type, 4, 1, &addr).is_err());
+
+        // 6. Missing slot is rejected
+        let missing = serde_json::json!({ "code": 200, "api_keys": [] });
+        assert!(verify_apikeys_response(&missing, 4, 1, &addr).is_err());
+    }
+
+    #[test]
+    fn adapter_readonly_vs_trading_ready_fail_closed_and_key_rotation_preserves_order_store() {
+        let adapter = test_adapter();
+        // Starts fail-closed before startup /api/v1/apikeys check
+        assert!(!adapter.is_readonly_connected());
+        assert!(!adapter.is_trading_ready());
+        let err = adapter.ensure_trading_ready().unwrap_err();
+        assert!(err.pre_send(), "trading_ready=false must fail-closed pre-send");
+
+        // Read-only can be connected while trading_ready remains false
+        adapter.readonly_connected.store(true, Ordering::SeqCst);
+        assert!(adapter.is_readonly_connected());
+        assert!(!adapter.is_trading_ready());
+        assert!(adapter.ensure_trading_ready().is_err());
+
+        // Once verified, trading_ready opens
+        adapter.set_trading_ready(true, None);
+        assert!(adapter.is_trading_ready());
+        assert!(adapter.ensure_trading_ready().is_ok());
+
+        // Key rotation resets ONLY local nonce cache, never OrderStore
+        let cloid = "0x00000000000100000000000000000001";
+        adapter.orders.insert(crate::core::types::OrderInfo {
+            order_id: "999".to_string(),
+            client_order_id: cloid.to_string(),
+            exchange_id: "lighter".to_string(),
+            account_id: adapter.account_id.clone(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status: crate::core::types::OrderStatus::Open,
+            price: Some(100_000.0),
+            quantity: 0.1,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.1,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            error: None,
+            origin: "manual".to_string(),
+            created_at: 1,
+            updated_at: 1,
+        });
+        let nonce_key = adapter.nonce_key();
+        super::super::order::reset_nonce_for_key(nonce_key);
+        assert!(!super::super::order::has_cached_nonce(nonce_key));
+        adapter.reset_local_nonce_cache();
+        assert!(!super::super::order::has_cached_nonce(nonce_key));
+        assert!(
+            adapter.orders.get_for_account(&adapter.account_id, cloid).is_some(),
+            "key rotation must never clear OrderStore"
+        );
+    }
 }

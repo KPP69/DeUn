@@ -18,11 +18,12 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use goldilocks_crypto::{AffinePoint, Fp5Element, Goldilocks, Point, ScalarField};
+use k256::ecdsa::{RecoveryId, Signature as EcdsaSignature, SigningKey, VerifyingKey};
 use num_bigint::BigUint;
 use poseidon_hash::hash_to_quintic_extension;
 use rand::rngs::OsRng;
 use rand::RngCore as _;
-use sha3::{Digest, Sha3_256, Sha3_512};
+use sha3::{Digest, Keccak256, Sha3_256, Sha3_512};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::Zeroize;
 
@@ -30,6 +31,7 @@ use super::tx::{
     auth_message_hash, resolve_order_expiry, Tx, TxContext, DEFAULT_AUTH_TOKEN_TTL_SECS,
     DEFAULT_TX_EXPIRE_MS,
 };
+use super::LighterNetwork;
 
 /// Separates hedged Schnorr nonces from any other hash of the key.
 const NONCE_DOMAIN: &[u8] = b"deun/lighter/schnorr-nonce/v1";
@@ -43,9 +45,21 @@ const ORDER_HEX: &str =
 /// Maximum recent nonce fingerprints retained per signer instance.
 const NONCES_REMEMBERED: usize = 1_000_000;
 
-/// Bytes of a scalar, field element, or hashed message.
+/// Bytes of a scalar, field element, or hashed message (ECgFp5 Schnorr / Poseidon2).
 pub const ELEMENT_BYTES: usize = 40;
 pub const SIGNATURE_BYTES: usize = 80;
+
+/// Bytes of a secp256k1 ECDSA private key and `r || s` signature (no `v`).
+pub const ECDSA_KEY_BYTES: usize = 32;
+pub const ECDSA_SIGNATURE_BYTES: usize = 64;
+
+/// Lighter `/api/v1/apikeys` `key_type` discriminator.
+pub const KEY_TYPE_SCHNORR_LEGACY: u8 = 0;
+pub const KEY_TYPE_ECDSA: u8 = 1;
+
+/// Revoked ECDSA public key sentinel returned by `/api/v1/apikeys` (`0x02` + 32 zero bytes).
+pub const REVOKED_ECDSA_PUBLIC_KEY: &str =
+    "0x020000000000000000000000000000000000000000000000000000000000000000";
 
 /// Positive multiples `1..=64` per 7-bit window in signed radix-128 recoding
 /// (`46 * 64 = 2,944` affine points of 80 bytes, ~230 KiB).
@@ -301,18 +315,98 @@ fn hedged_nonce(
 }
 
 /// Normalize an API key private key: an optional `0x` prefix is stripped,
-/// the remaining 80 hex chars (40 bytes) are validated, and the `0x`-prefixed
-/// lowercase form is returned. The error names the field, never the value.
+/// accepting either 64 hex chars (32 bytes, ECDSA `key_type: 1`) or 80 hex chars
+/// (40 bytes, legacy ECgFp5 Schnorr `key_type: 0`), and returning the `0x`-prefixed
+/// lowercase form. The error names the field, never the value.
 pub fn normalize_api_key(key: &str) -> Result<String, String> {
-    let hex = key
-        .trim()
+    let trimmed = key.trim();
+    let hex = trimmed
         .strip_prefix("0x")
-        .or_else(|| key.trim().strip_prefix("0X"))
-        .unwrap_or_else(|| key.trim());
-    if hex.len() != 80 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("API Key 私钥格式无效：须为 80 位十六进制（40 字节）".to_string());
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if !matches!(hex.len(), 64 | 80) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(
+            "API Key 私钥格式无效：须为 64 位（ECDSA 32 字节）或 80 位（旧版 Schnorr 40 字节）十六进制"
+                .to_string(),
+        );
     }
     Ok(format!("0x{}", hex.to_ascii_lowercase()))
+}
+
+/// Format a 20-byte Ethereum-style address with EIP-55 mixed-case checksum.
+pub fn eip55_address_from_bytes(addr: &[u8; 20]) -> String {
+    let lower = hex::encode(addr);
+    let hash = Keccak256::digest(lower.as_bytes());
+    let mut out = String::with_capacity(42);
+    out.push_str("0x");
+    for (idx, ch) in lower.chars().enumerate() {
+        let nibble = if idx % 2 == 0 {
+            hash[idx / 2] >> 4
+        } else {
+            hash[idx / 2] & 0x0f
+        };
+        if ch.is_ascii_alphabetic() && nibble >= 8 {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Derive Lighter's domain-separated EIP-55 ECDSA API key address:
+/// `keccak256(network.ecdsa_domain_prefix() || uncompressed_pubkey[1..65])[12..32]`.
+pub fn derive_lighter_ecdsa_address(
+    verifying_key: &VerifyingKey,
+    network: LighterNetwork,
+) -> Result<String, String> {
+    let encoded = verifying_key.to_encoded_point(false);
+    let raw = encoded.as_bytes();
+    if raw.len() != 65 || raw[0] != 0x04 {
+        return Err("Lighter ECDSA 未压缩公钥格式异常（须为 65 字节 0x04 前缀）".to_string());
+    }
+    let mut hasher = Keccak256::new();
+    hasher.update(network.ecdsa_domain_prefix());
+    hasher.update(&raw[1..65]);
+    let digest = hasher.finalize();
+    let mut addr = [0u8; 20];
+    addr.copy_from_slice(&digest[12..32]);
+    Ok(eip55_address_from_bytes(&addr))
+}
+
+/// EIP-191 personal_sign digest: `keccak256("\x19Ethereum Signed Message:\n{len}" || payload)`.
+fn eip191_digest(payload: &[u8]) -> [u8; 32] {
+    let mut hasher = Keccak256::new();
+    hasher.update(b"\x19Ethereum Signed Message:\n");
+    hasher.update(payload.len().to_string().as_bytes());
+    hasher.update(payload);
+    hasher.finalize().into()
+}
+
+/// Sign `payload` with EIP-191 + secp256k1 low-s ECDSA (`k256 0.13.4`).
+/// Handles `sig.normalize_s()` `Option` safely (no `.unwrap()`), flipping
+/// `RecoveryId::is_y_odd()` when normalized, and returns 64-byte `r || s` (no `v`).
+fn sign_ecdsa_eip191(
+    signing_key: &SigningKey,
+    payload: &[u8],
+) -> Result<([u8; ECDSA_SIGNATURE_BYTES], RecoveryId), String> {
+    let digest = eip191_digest(payload);
+    let (sig, rec_id): (EcdsaSignature, RecoveryId) = signing_key
+        .sign_prehash_recoverable(&digest)
+        .map_err(|e| format!("Lighter ECDSA 签名失败：{e}"))?;
+    let (norm_sig, norm_rec_id) = match sig.normalize_s() {
+        Some(low_s) => (
+            low_s,
+            RecoveryId::new(!rec_id.is_y_odd(), rec_id.is_x_reduced()),
+        ),
+        None => (sig, rec_id),
+    };
+    let raw = norm_sig.to_bytes();
+    let out: [u8; ECDSA_SIGNATURE_BYTES] = raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| "Lighter ECDSA 签名长度异常".to_string())?;
+    Ok((out, norm_rec_id))
 }
 
 /// Derive the Lighter client order index (uint48) from our cloid.
@@ -428,89 +522,27 @@ impl NonceGuard {
     }
 }
 
-/// Pure Rust Lighter / RH Lighter signer. Each instance holds its own
-/// chain ID, account index, API key index, and private scalar (zeroized on Drop).
-pub struct LighterSigner {
-    context: TxContext,
+struct SchnorrLegacyKey {
     secret: [u8; ELEMENT_BYTES],
     public: [u8; ELEMENT_BYTES],
     seed: [u8; 32],
     nonce_guard: Mutex<NonceGuard>,
-    cached_auth_token: Mutex<Option<(std::time::Instant, String)>>,
 }
 
-impl std::fmt::Debug for LighterSigner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LighterSigner")
-            .field("chain_id", &self.context.chain_id)
-            .field("account_index", &self.context.account_index)
-            .field("api_key_index", &self.context.api_key_index)
-            .field("public", &self.public_key_hex())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Drop for LighterSigner {
+impl Drop for SchnorrLegacyKey {
     fn drop(&mut self) {
         self.secret.zeroize();
         self.seed.zeroize();
     }
 }
 
-/// Parameters for signing a Lighter create-order transaction.
-#[derive(Clone, Copy, Debug)]
-pub struct CreateOrderSignParams {
-    pub market_index: i64,
-    pub client_order_index: i64,
-    pub base_amount: i64,
-    pub price: u32,
-    pub is_ask: bool,
-    pub order_type: u8,
-    pub time_in_force: u8,
-    pub reduce_only: bool,
-    pub trigger_price: u32,
-    pub order_expiry: i64,
-    pub nonce: i64,
-}
-
-impl LighterSigner {
-    pub fn new(
-        chain_id: i32,
-        api_key_index: i32,
-        account_index: i64,
-        mut api_key_private_key: String,
-    ) -> Result<Self, String> {
-        let chain_id =
-            u32::try_from(chain_id).map_err(|_| format!("Lighter chain_id 无效：{chain_id}"))?;
-        let api_key_index = u8::try_from(api_key_index)
-            .map_err(|_| format!("Lighter API Key Index 无效：{api_key_index}"))?;
-
-        let normalized = normalize_api_key(&api_key_private_key);
-        api_key_private_key.zeroize();
-        let mut normalized = normalized?;
-
-        let hex_digits = normalized
-            .strip_prefix("0x")
-            .unwrap_or(&normalized);
-        let decoded_res = hex::decode(hex_digits)
-            .map_err(|_| "API Key 私钥格式无效：须为 80 位十六进制（40 字节）".to_string());
-        normalized.zeroize();
-        let mut decoded = decoded_res?;
-
-        if decoded.len() != ELEMENT_BYTES {
-            decoded.zeroize();
-            return Err("API Key 私钥格式无效：须为 80 位十六进制（40 字节）".to_string());
-        }
-        let mut secret = [0u8; ELEMENT_BYTES];
-        secret.copy_from_slice(&decoded);
-        decoded.zeroize();
-
+impl SchnorrLegacyKey {
+    fn from_bytes(mut secret: [u8; ELEMENT_BYTES]) -> Result<Self, String> {
         let valid = canonical_scalar(&secret).is_some_and(|v| v != BigUint::ZERO);
         if !valid {
             secret.zeroize();
             return Err("API Key 私钥不是合法的 ECgFp5 标量".to_string());
         }
-
         let mut raw_seed = [0u8; 32];
         OsRng
             .try_fill_bytes(&mut raw_seed)
@@ -529,24 +561,12 @@ impl LighterSigner {
 
         // Warm the fixed-base generator table and derive the public key.
         let public = canonicalize_fp5(mul_generator(&secret).encode()).to_bytes_le();
-
         Ok(Self {
-            context: TxContext {
-                chain_id,
-                account_index,
-                api_key_index,
-            },
             secret,
             public,
             seed,
             nonce_guard: Mutex::new(NonceGuard::default()),
-            cached_auth_token: Mutex::new(None),
         })
-    }
-
-    /// Lowercase hex public key (40 bytes, without `0x`).
-    pub fn public_key_hex(&self) -> String {
-        hex::encode(self.public)
     }
 
     fn sign_message(&self, message: &[u8; ELEMENT_BYTES]) -> Result<[u8; SIGNATURE_BYTES], String> {
@@ -577,16 +597,232 @@ impl LighterSigner {
         nonce.zeroize();
         sig
     }
+}
+
+enum SignerKey {
+    /// secp256k1 ECDSA (`key_type: 1`, 32-byte private key).
+    Ecdsa {
+        signing_key: SigningKey,
+        address_eip55: String,
+        compressed_pubkey: [u8; 33],
+    },
+    /// Legacy ECgFp5 Schnorr (`key_type: 0`, 40-byte private key, deprecated 2027-01-15).
+    SchnorrLegacy(SchnorrLegacyKey),
+}
+
+/// Pure Rust Lighter / RH Lighter signer. Each instance holds its own
+/// network, chain ID, account index, API key index, and private key (zeroized on Drop).
+pub struct LighterSigner {
+    network: LighterNetwork,
+    context: TxContext,
+    key: SignerKey,
+    cached_auth_token: Mutex<Option<(std::time::Instant, String)>>,
+}
+
+impl std::fmt::Debug for LighterSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LighterSigner")
+            .field("network", &self.network)
+            .field("chain_id", &self.context.chain_id)
+            .field("account_index", &self.context.account_index)
+            .field("api_key_index", &self.context.api_key_index)
+            .field("key_type", &self.key_type())
+            .field("public", &self.public_key_hex())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parameters for signing a Lighter create-order transaction.
+#[derive(Clone, Copy, Debug)]
+pub struct CreateOrderSignParams {
+    pub market_index: i64,
+    pub client_order_index: i64,
+    pub base_amount: i64,
+    pub price: u32,
+    pub is_ask: bool,
+    pub order_type: u8,
+    pub time_in_force: u8,
+    pub reduce_only: bool,
+    pub trigger_price: u32,
+    pub order_expiry: i64,
+    pub nonce: i64,
+}
+
+impl LighterSigner {
+    /// Construct a signer bound to `network`'s canonical chain ID (`304` Mainnet / `466324` Robinhood).
+    pub fn new(
+        network: LighterNetwork,
+        api_key_index: i32,
+        account_index: i64,
+        api_key_private_key: String,
+    ) -> Result<Self, String> {
+        Self::with_chain_id(
+            network,
+            network.chain_id() as i32,
+            api_key_index,
+            account_index,
+            api_key_private_key,
+        )
+    }
+
+    /// Construct a signer with an explicit `chain_id` (e.g. testnet `300`) while keeping
+    /// `LighterNetwork` explicit so `LIGHTER_L2_ECDSA_V1` vs `LIGHTER_RH_ECDSA_V1` is never
+    /// inferred from `chain_id`.
+    pub fn with_chain_id(
+        network: LighterNetwork,
+        chain_id: i32,
+        api_key_index: i32,
+        account_index: i64,
+        mut api_key_private_key: String,
+    ) -> Result<Self, String> {
+        let chain_id =
+            u32::try_from(chain_id).map_err(|_| format!("Lighter chain_id 无效：{chain_id}"))?;
+        let api_key_index = u8::try_from(api_key_index)
+            .map_err(|_| format!("Lighter API Key Index 无效：{api_key_index}"))?;
+
+        let normalized = normalize_api_key(&api_key_private_key);
+        api_key_private_key.zeroize();
+        let mut normalized = normalized?;
+
+        let hex_digits = normalized.strip_prefix("0x").unwrap_or(&normalized);
+        let decoded_res = hex::decode(hex_digits).map_err(|_| {
+            "API Key 私钥格式无效：须为 64 位（ECDSA 32 字节）或 80 位（旧版 Schnorr 40 字节）十六进制"
+                .to_string()
+        });
+        normalized.zeroize();
+        let mut decoded = decoded_res?;
+
+        let key = match decoded.len() {
+            ECDSA_KEY_BYTES => {
+                let signing_key = SigningKey::from_slice(&decoded)
+                    .map_err(|_| "API Key 私钥不是合法的 secp256k1 标量".to_string());
+                decoded.zeroize();
+                let signing_key = signing_key?;
+                let verifying_key = signing_key.verifying_key();
+                let address_eip55 = derive_lighter_ecdsa_address(verifying_key, network)?;
+                let compressed = verifying_key.to_encoded_point(true);
+                let compressed_pubkey: [u8; 33] = compressed
+                    .as_bytes()
+                    .try_into()
+                    .map_err(|_| "Lighter ECDSA 压缩公钥长度异常".to_string())?;
+                SignerKey::Ecdsa {
+                    signing_key,
+                    address_eip55,
+                    compressed_pubkey,
+                }
+            }
+            ELEMENT_BYTES => {
+                let mut secret = [0u8; ELEMENT_BYTES];
+                secret.copy_from_slice(&decoded);
+                decoded.zeroize();
+                SignerKey::SchnorrLegacy(SchnorrLegacyKey::from_bytes(secret)?)
+            }
+            _ => {
+                decoded.zeroize();
+                return Err(
+                    "API Key 私钥格式无效：须为 64 位（ECDSA 32 字节）或 80 位（旧版 Schnorr 40 字节）十六进制"
+                        .to_string(),
+                );
+            }
+        };
+
+        Ok(Self {
+            network,
+            context: TxContext {
+                chain_id,
+                account_index,
+                api_key_index,
+            },
+            key,
+            cached_auth_token: Mutex::new(None),
+        })
+    }
+
+    pub fn network(&self) -> LighterNetwork {
+        self.network
+    }
+
+    pub fn key_type(&self) -> u8 {
+        match self.key {
+            SignerKey::Ecdsa { .. } => KEY_TYPE_ECDSA,
+            SignerKey::SchnorrLegacy(_) => KEY_TYPE_SCHNORR_LEGACY,
+        }
+    }
+
+    pub fn is_legacy_schnorr(&self) -> bool {
+        matches!(self.key, SignerKey::SchnorrLegacy(_))
+    }
+
+    /// Expected `public_key` value returned by `/api/v1/apikeys`:
+    /// - For ECDSA (`key_type: 1`): EIP-55 checksummed `"0x..."` address.
+    /// - For SchnorrLegacy (`key_type: 0`): 80-char lowercase hex (40 bytes, without `0x`).
+    pub fn public_key_hex(&self) -> String {
+        match &self.key {
+            SignerKey::Ecdsa { address_eip55, .. } => address_eip55.clone(),
+            SignerKey::SchnorrLegacy(legacy) => hex::encode(legacy.public),
+        }
+    }
+
+    /// EIP-55 checksummed address for ECDSA keys (`None` for legacy Schnorr).
+    pub fn ecdsa_address_eip55(&self) -> Option<&str> {
+        match &self.key {
+            SignerKey::Ecdsa { address_eip55, .. } => Some(address_eip55.as_str()),
+            SignerKey::SchnorrLegacy(_) => None,
+        }
+    }
+
+    /// 33-byte compressed secp256k1 public key as `"0x..."` hex (`None` for legacy Schnorr).
+    pub fn compressed_pubkey_hex(&self) -> Option<String> {
+        match &self.key {
+            SignerKey::Ecdsa {
+                compressed_pubkey, ..
+            } => Some(format!("0x{}", hex::encode(compressed_pubkey))),
+            SignerKey::SchnorrLegacy(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn sign_message(&self, message: &[u8; ELEMENT_BYTES]) -> Result<[u8; SIGNATURE_BYTES], String> {
+        match &self.key {
+            SignerKey::SchnorrLegacy(legacy) => legacy.sign_message(message),
+            SignerKey::Ecdsa { .. } => {
+                Err("ECDSA 签名器不支持旧版 80 字节 Schnorr 签名接口".to_string())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn sign_message_with_fresh_bytes(
+        &self,
+        message: &[u8; ELEMENT_BYTES],
+        fresh: &[u8; 32],
+    ) -> Result<[u8; SIGNATURE_BYTES], String> {
+        match &self.key {
+            SignerKey::SchnorrLegacy(legacy) => legacy.sign_message_with_fresh_bytes(message, fresh),
+            SignerKey::Ecdsa { .. } => {
+                Err("ECDSA 签名器不支持旧版 Schnorr fresh-bytes 接口".to_string())
+            }
+        }
+    }
 
     fn sign_tx(&self, tx: &Tx, nonce: i64, expired_at_ms: i64) -> Result<SignedTx, String> {
         if nonce < 0 {
             return Err(format!("Lighter 交易 nonce 无效：{nonce}"));
         }
         let message = tx.message_hash(&self.context, nonce, expired_at_ms);
-        let signature = self.sign_message(&message)?;
+        let tx_info = match &self.key {
+            SignerKey::Ecdsa { signing_key, .. } => {
+                let (sig64, _) = sign_ecdsa_eip191(signing_key, &message)?;
+                tx.tx_info(&self.context, nonce, expired_at_ms, &sig64)
+            }
+            SignerKey::SchnorrLegacy(legacy) => {
+                let sig80 = legacy.sign_message(&message)?;
+                tx.tx_info(&self.context, nonce, expired_at_ms, &sig80)
+            }
+        };
         Ok(SignedTx {
             tx_type: tx.tx_type(),
-            tx_info: tx.tx_info(&self.context, nonce, expired_at_ms, &signature),
+            tx_info,
             tx_hash: hex::encode(message),
         })
     }
@@ -691,8 +927,17 @@ impl LighterSigner {
             "{deadline_unix_s}:{}:{}",
             self.context.account_index, self.context.api_key_index
         );
-        let signature = self.sign_message(&auth_message_hash(&message))?;
-        Ok(format!("{message}:{}", hex::encode(signature)))
+        let sig_hex = match &self.key {
+            SignerKey::Ecdsa { signing_key, .. } => {
+                let (sig64, _) = sign_ecdsa_eip191(signing_key, message.as_bytes())?;
+                hex::encode(sig64)
+            }
+            SignerKey::SchnorrLegacy(legacy) => {
+                let sig80 = legacy.sign_message(&auth_message_hash(&message))?;
+                hex::encode(sig80)
+            }
+        };
+        Ok(format!("{message}:{sig_hex}"))
     }
 
     pub async fn sign_create_order_async(
@@ -803,8 +1048,15 @@ mod tests {
         hex::decode(TEST_PUBLIC_KEY).unwrap().try_into().unwrap()
     }
 
-    fn test_signer(chain_id: i32) -> LighterSigner {
-        LighterSigner::new(chain_id, 4, 12345, TEST_KEY.to_string()).unwrap()
+    fn test_signer(network: LighterNetwork) -> LighterSigner {
+        LighterSigner::new(network, 4, 12345, TEST_KEY.to_string()).unwrap()
+    }
+
+    fn legacy_key(signer: &LighterSigner) -> &SchnorrLegacyKey {
+        match &signer.key {
+            SignerKey::SchnorrLegacy(k) => k,
+            SignerKey::Ecdsa { .. } => panic!("expected SchnorrLegacy signer"),
+        }
     }
 
     fn without_signature(tx_info: &str) -> (Value, String) {
@@ -826,7 +1078,7 @@ mod tests {
 
     #[test]
     fn public_key_matches_official_go_signer_and_debug_hides_secret() {
-        let signer = test_signer(304);
+        let signer = test_signer(LighterNetwork::Mainnet);
         assert_eq!(signer.public_key_hex(), TEST_PUBLIC_KEY);
         assert!(
             !format!("{signer:?}").contains("8120961"),
@@ -837,13 +1089,13 @@ mod tests {
     #[test]
     fn invalid_scalar_keys_are_refused() {
         for key in ["0x00", &"00".repeat(40), &"ff".repeat(40), "zz"] {
-            assert!(LighterSigner::new(304, 4, 12345, key.to_string()).is_err(), "{key}");
+            assert!(LighterSigner::new(LighterNetwork::Mainnet, 4, 12345, key.to_string()).is_err(), "{key}");
         }
     }
 
     #[test]
     fn signing_same_message_twice_produces_distinct_valid_signatures() {
-        let signer = test_signer(304);
+        let signer = test_signer(LighterNetwork::Mainnet);
         let pub_bytes = public_key_bytes();
         let msg = message(1);
         let sig1 = signer.sign_message(&msg).unwrap();
@@ -860,10 +1112,10 @@ mod tests {
 
     #[test]
     fn repeated_randomness_never_repeats_nonce_across_messages_and_refuses_replay() {
-        let signer = test_signer(304);
+        let signer = test_signer(LighterNetwork::Mainnet);
         let stuck = [7u8; 32];
-        let a = hedged_nonce(&signer.secret, &signer.seed, &message(1), &stuck).unwrap();
-        let b = hedged_nonce(&signer.secret, &signer.seed, &message(2), &stuck).unwrap();
+        let a = hedged_nonce(&legacy_key(&signer).secret, &legacy_key(&signer).seed, &message(1), &stuck).unwrap();
+        let b = hedged_nonce(&legacy_key(&signer).secret, &legacy_key(&signer).seed, &message(2), &stuck).unwrap();
         assert_ne!(a, b);
         signer.sign_message_with_fresh_bytes(&message(1), &stuck).unwrap();
         signer.sign_message_with_fresh_bytes(&message(2), &stuck).unwrap();
@@ -875,14 +1127,14 @@ mod tests {
 
     #[test]
     fn fast_signer_matches_goldilocks_crypto_byte_for_byte() {
-        let signer = test_signer(304);
+        let signer = test_signer(LighterNetwork::Mainnet);
         for i in 0..16u8 {
             let msg = message(i);
             let fresh = [i.wrapping_add(3); 32];
-            let nonce = hedged_nonce(&signer.secret, &signer.seed, &msg, &fresh).unwrap();
+            let nonce = hedged_nonce(&legacy_key(&signer).secret, &legacy_key(&signer).seed, &msg, &fresh).unwrap();
             let expected =
-                goldilocks_crypto::sign_hashed_message(&signer.secret, &msg, &nonce).unwrap();
-            let actual = sign_hashed_message_fast(&signer.secret, &msg, &nonce).unwrap();
+                goldilocks_crypto::sign_hashed_message(&legacy_key(&signer).secret, &msg, &nonce).unwrap();
+            let actual = sign_hashed_message_fast(&legacy_key(&signer).secret, &msg, &nonce).unwrap();
             assert_eq!(actual.as_slice(), expected.as_slice(), "case {i}");
         }
     }
@@ -958,7 +1210,7 @@ mod tests {
             ),
         ];
 
-        let signer = test_signer(304);
+        let signer = test_signer(LighterNetwork::Mainnet);
         let pub_bytes = public_key_bytes();
 
         for (name, tx, expected_type, expected_json, expected_hash) in vectors {
@@ -1005,7 +1257,7 @@ mod tests {
         let pub_bytes = public_key_bytes();
         assert!(verify(&pub_bytes, &auth_message_hash(msg), &ref_sig));
 
-        let signer = test_signer(304);
+        let signer = test_signer(LighterNetwork::Mainnet);
         let ours = signer.auth_token_at(1_795_900_000).unwrap();
         let (our_msg, our_sig_hex) = ours.rsplit_once(':').unwrap();
         assert_eq!(our_msg, msg);
@@ -1015,7 +1267,7 @@ mod tests {
 
     #[test]
     fn create_order_covers_reduce_only_trigger_order_types_and_28d_expiry_expansion() {
-        let signer = test_signer(304);
+        let signer = test_signer(LighterNetwork::Mainnet);
         let pub_bytes = public_key_bytes();
 
         // 1. Order expiry == -1 expands to ~now + 28d - 60s (never -1 in JSON or hash).
@@ -1104,7 +1356,7 @@ mod tests {
 
     #[test]
     fn update_leverage_tx_type_20_hash_and_json_match_lighter_go_v1_0_12() {
-        let signer = test_signer(304);
+        let signer = test_signer(LighterNetwork::Mainnet);
         let pub_bytes = public_key_bytes();
         let market_index = 1i64;
         let fraction = 1000i32; // 10x leverage
@@ -1151,8 +1403,8 @@ mod tests {
 
     #[test]
     fn dual_chain_isolation_same_key_produces_different_tx_hash() {
-        let mainnet = test_signer(304);
-        let rh = test_signer(466_324);
+        let mainnet = test_signer(LighterNetwork::Mainnet);
+        let rh = test_signer(LighterNetwork::Robinhood);
 
         let tx_main = mainnet
             .sign_cancel_order_at(91, 1_795_800_000_001, 10, 1_795_850_662_494)
@@ -1318,5 +1570,169 @@ mod tests {
         assert_eq!(cloid_to_client_order_index("0x000000000001zzzz"), None);
         assert_eq!(cloid_to_client_order_index("0x00000000001"), None);
         assert_eq!(cloid_to_client_order_index("000000000001"), None);
+    }
+
+    // ── PR-0: Lighter ECDSA key_type: 1 tests ─────────────────────────────────
+
+    const TEST_ECDSA_KEY: &str =
+        "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+
+    #[test]
+    fn normalize_api_key_accepts_32b_ecdsa_and_40b_schnorr_and_rejects_others() {
+        let key32 = "ab".repeat(32);
+        assert_eq!(normalize_api_key(&key32).unwrap(), format!("0x{key32}"));
+        assert_eq!(
+            normalize_api_key(&format!("0X{}", "AB".repeat(32))).unwrap(),
+            format!("0x{key32}")
+        );
+        // Reject 31B, 33B, 39B, 41B
+        for bad_len in [31usize, 33, 39, 41] {
+            let bad = "ab".repeat(bad_len);
+            assert!(normalize_api_key(&bad).is_err(), "len={bad_len}");
+        }
+        // Reject zero secp256k1 scalar and >= n scalar
+        assert!(LighterSigner::new(
+            LighterNetwork::Mainnet,
+            4,
+            12345,
+            format!("0x{}", "00".repeat(32)),
+        )
+        .is_err());
+        assert!(LighterSigner::new(
+            LighterNetwork::Mainnet,
+            4,
+            12345,
+            format!("0x{}", "ff".repeat(32)),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ecdsa_network_enum_isolates_domain_prefix_even_on_shared_chain_id_300() {
+        let core_300 = LighterSigner::with_chain_id(
+            LighterNetwork::Mainnet,
+            300,
+            4,
+            12345,
+            TEST_ECDSA_KEY.to_string(),
+        )
+        .unwrap();
+        let rh_300 = LighterSigner::with_chain_id(
+            LighterNetwork::Robinhood,
+            300,
+            4,
+            12345,
+            TEST_ECDSA_KEY.to_string(),
+        )
+        .unwrap();
+        assert_eq!(core_300.key_type(), KEY_TYPE_ECDSA);
+        assert!(!core_300.is_legacy_schnorr());
+        assert_eq!(rh_300.key_type(), KEY_TYPE_ECDSA);
+
+        let core_addr = core_300.ecdsa_address_eip55().unwrap();
+        let rh_addr = rh_300.ecdsa_address_eip55().unwrap();
+        assert_eq!(core_addr.len(), 42);
+        assert_eq!(rh_addr.len(), 42);
+        assert!(core_addr.starts_with("0x"));
+        assert!(rh_addr.starts_with("0x"));
+        assert_ne!(
+            core_addr.to_ascii_lowercase(),
+            rh_addr.to_ascii_lowercase(),
+            "Core and Robinhood must derive distinct ECDSA addresses even with chain_id=300"
+        );
+        // Debug never leaks secret key
+        assert!(!format!("{core_300:?}").contains("4c0883a6"));
+
+        // Independently recompute EIP-55 address from uncompressed 65B pubkey (0x04 || x || y)
+        let sk_bytes = hex::decode(TEST_ECDSA_KEY.strip_prefix("0x").unwrap()).unwrap();
+        let sk = SigningKey::from_slice(&sk_bytes).unwrap();
+        let uncompressed = sk.verifying_key().to_encoded_point(false);
+        let raw = uncompressed.as_bytes();
+        assert_eq!(raw.len(), 65);
+        assert_eq!(raw[0], 0x04);
+        let mut h = Keccak256::new();
+        h.update(b"LIGHTER_L2_ECDSA_V1");
+        h.update(&raw[1..65]);
+        let d = h.finalize();
+        let mut addr20 = [0u8; 20];
+        addr20.copy_from_slice(&d[12..32]);
+        assert_eq!(core_addr, eip55_address_from_bytes(&addr20));
+    }
+
+    #[test]
+    fn ecdsa_l2_tx_sig_is_64b_low_s_base64_and_verifies_over_eip191_40b_poseidon_hash() {
+        let signer = LighterSigner::new(
+            LighterNetwork::Mainnet,
+            4,
+            12345,
+            TEST_ECDSA_KEY.to_string(),
+        )
+        .unwrap();
+        let signed = signer
+            .sign_cancel_order_at(91, 1_795_800_000_001, 10, 1_795_850_662_494)
+            .unwrap();
+        assert_eq!(signed.tx_type, 15);
+        assert_eq!(signed.tx_hash.len(), 80); // 40-byte Poseidon2 hash hex
+
+        let v: Value = serde_json::from_str(&signed.tx_info).unwrap();
+        let sig_b64 = v["Sig"].as_str().unwrap();
+        assert_eq!(sig_b64.len(), 88, "64-byte Base64 must be 88 chars");
+        assert!(sig_b64.ends_with("=="), "64-byte Base64 must end with ==");
+        let sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(sig_b64)
+            .unwrap();
+        assert_eq!(sig_bytes.len(), ECDSA_SIGNATURE_BYTES);
+
+        // Verify low-s and cryptographic validity against EIP-191(\x19Ethereum Signed Message:\n40 || txHash)
+        let sig = EcdsaSignature::from_slice(&sig_bytes).unwrap();
+        assert!(sig.normalize_s().is_none(), "signature must be canonical low-s");
+
+        let tx_hash_bytes = hex::decode(&signed.tx_hash).unwrap();
+        assert_eq!(tx_hash_bytes.len(), 40);
+        let digest = eip191_digest(&tx_hash_bytes);
+        let sk_bytes = hex::decode(TEST_ECDSA_KEY.strip_prefix("0x").unwrap()).unwrap();
+        let sk = SigningKey::from_slice(&sk_bytes).unwrap();
+        let vk = sk.verifying_key();
+        use k256::ecdsa::signature::hazmat::PrehashVerifier as _;
+        assert!(vk.verify_prehash(&digest, &sig).is_ok());
+    }
+
+    #[test]
+    fn ecdsa_auth_token_uses_dynamic_eip191_len_and_128_char_lowercase_hex() {
+        let signer = LighterSigner::new(
+            LighterNetwork::Mainnet,
+            4,
+            12345,
+            TEST_ECDSA_KEY.to_string(),
+        )
+        .unwrap();
+        let tok = signer.auth_token_at(1_795_900_000).unwrap();
+        let (msg, sig_hex) = tok.rsplit_once(':').unwrap();
+        assert_eq!(msg, "1795900000:12345:4");
+        assert_eq!(sig_hex.len(), 128, "64-byte hex signature must be 128 chars");
+        assert_eq!(sig_hex, sig_hex.to_ascii_lowercase());
+
+        let sig_bytes = hex::decode(sig_hex).unwrap();
+        assert_eq!(sig_bytes.len(), 64);
+        let sig = EcdsaSignature::from_slice(&sig_bytes).unwrap();
+        assert!(sig.normalize_s().is_none(), "auth token signature must be low-s");
+
+        let digest = eip191_digest(msg.as_bytes());
+        let sk_bytes = hex::decode(TEST_ECDSA_KEY.strip_prefix("0x").unwrap()).unwrap();
+        let sk = SigningKey::from_slice(&sk_bytes).unwrap();
+        let vk = sk.verifying_key();
+        use k256::ecdsa::signature::hazmat::PrehashVerifier as _;
+        assert!(vk.verify_prehash(&digest, &sig).is_ok());
+
+        // Also verify recovery ID parity flip matches VerifyingKey across multiple payloads
+        for i in 0..32u8 {
+            let payload = format!("17959000{:02}:12345:{}", i, i + 4);
+            let (raw64, rec_id) = sign_ecdsa_eip191(&sk, payload.as_bytes()).unwrap();
+            let s = EcdsaSignature::from_slice(&raw64).unwrap();
+            assert!(s.normalize_s().is_none());
+            let d = eip191_digest(payload.as_bytes());
+            let recovered = VerifyingKey::recover_from_prehash(&d, &s, rec_id).unwrap();
+            assert_eq!(&recovered, vk);
+        }
     }
 }

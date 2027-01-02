@@ -900,7 +900,7 @@ mod tests {
         let orders = Arc::new(OrderStore::new());
         let reconcile = Arc::new(ReconcileState::new());
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
-        let signer = Arc::new(LighterSigner::new(304, 4, 10, sk.to_string()).expect("signer"));
+        let signer = Arc::new(LighterSigner::new(LighterNetwork::Mainnet, 4, 10, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
             crate::venues::common::VenueBase::new("lighter", "acc-lighter-1".into(), bus, live, orders.clone(), reconcile),
             LighterNetwork::Mainnet,
@@ -1065,7 +1065,7 @@ mod tests {
         let orders = Arc::new(OrderStore::new());
         let reconcile = Arc::new(ReconcileState::new());
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
-        let signer = Arc::new(LighterSigner::new(304, 3, 1, sk.to_string()).expect("signer"));
+        let signer = Arc::new(LighterSigner::new(LighterNetwork::Mainnet, 3, 1, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
             crate::venues::common::VenueBase::new("lighter", "acc-lighter-stats".into(), EventBus::new(16), live.clone(), orders, reconcile.clone()),
             LighterNetwork::Mainnet,
@@ -1196,7 +1196,7 @@ mod tests {
 
         let orders = Arc::new(OrderStore::new());
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
-        let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
+        let signer = Arc::new(LighterSigner::new(LighterNetwork::Mainnet, 4, 42, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
             crate::venues::common::VenueBase::new("lighter", "acc-lighter-trade".into(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), orders.clone(), Arc::new(ReconcileState::new())),
             LighterNetwork::Mainnet,
@@ -1319,7 +1319,7 @@ mod tests {
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
         let make_adapter = |account_id: &str, account_index: u64| {
             let signer = Arc::new(
-                LighterSigner::new(304, 4, account_index as i64, sk.to_string()).expect("signer"),
+                LighterSigner::new(LighterNetwork::Mainnet, 4, account_index as i64, sk.to_string()).expect("signer"),
             );
             LighterAdapter::new(
             crate::venues::common::VenueBase::new("lighter", account_id.into(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), orders.clone(), Arc::new(ReconcileState::new())),
@@ -1450,7 +1450,7 @@ mod tests {
     #[test]
     fn corrupt_full_positions_snapshot_does_not_advance_watermark() {
         let sk = "11".repeat(40);
-        let signer = Arc::new(LighterSigner::new(304, 4, 99, sk).expect("signer"));
+        let signer = Arc::new(LighterSigner::new(LighterNetwork::Mainnet, 4, 99, sk).expect("signer"));
         let reconcile = Arc::new(ReconcileState::new());
         let adapter = LighterAdapter::new(
             crate::venues::common::VenueBase::new("lighter", "acc-corrupt-snap".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(OrderStore::new()), reconcile.clone()),
@@ -1589,7 +1589,7 @@ mod tests {
         use crate::venues::lighter::{LighterAdapter, LighterNetwork};
 
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
-        let signer = Arc::new(LighterSigner::new(304, 4, 10, sk.to_string()).expect("signer"));
+        let signer = Arc::new(LighterSigner::new(LighterNetwork::Mainnet, 4, 10, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
             crate::venues::common::VenueBase::new("lighter", "acc-lighter-map-key".into(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(OrderStore::new()), Arc::new(ReconcileState::new())),
             LighterNetwork::Mainnet,
@@ -1633,7 +1633,7 @@ mod tests {
 
         let orders = Arc::new(OrderStore::new());
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
-        let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
+        let signer = Arc::new(LighterSigner::new(LighterNetwork::Mainnet, 4, 42, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
             crate::venues::common::VenueBase::new("lighter", "acc-lighter-self-trade".into(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), orders.clone(), Arc::new(ReconcileState::new())),
             LighterNetwork::Mainnet,
@@ -1696,7 +1696,7 @@ mod tests {
         let live = Arc::new(RwLock::new(HashMap::new()));
         let orders = Arc::new(OrderStore::new());
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
-        let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
+        let signer = Arc::new(LighterSigner::new(LighterNetwork::Mainnet, 4, 42, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
             crate::venues::common::VenueBase::new(
                 "lighter",
@@ -1761,7 +1761,7 @@ mod tests {
         let orders = Arc::new(OrderStore::new());
         let reconcile = sync.reconcile_state();
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
-        let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
+        let signer = Arc::new(LighterSigner::new(LighterNetwork::Mainnet, 4, 42, sk.to_string()).expect("signer"));
         let mut adapter = LighterAdapter::new(
             crate::venues::common::VenueBase::new(
                 "lighter",
@@ -1839,7 +1839,7 @@ mod tests {
         let orders = Arc::new(OrderStore::new());
         let reconcile = sync.reconcile_state();
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
-        let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
+        let signer = Arc::new(LighterSigner::new(LighterNetwork::Mainnet, 4, 42, sk.to_string()).expect("signer"));
         let mut adapter = LighterAdapter::new(
             crate::venues::common::VenueBase::new(
                 "lighter",
@@ -1891,7 +1891,7 @@ mod tests {
     fn unmatched_account_id_trade_is_dropped() {
         let orders = Arc::new(OrderStore::new());
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
-        let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
+        let signer = Arc::new(LighterSigner::new(LighterNetwork::Mainnet, 4, 42, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
             crate::venues::common::VenueBase::new(
                 "lighter",

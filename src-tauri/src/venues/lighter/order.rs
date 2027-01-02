@@ -257,6 +257,17 @@ pub(crate) fn prewarm_nonce_if_absent(key: (u64, u64, i32), fetched: i64) -> boo
     true
 }
 
+/// Reset ONLY the local monotonic nonce cache for `key` (used on key rotation
+/// or adapter rebuild so `OrderStore` is never cleared).
+pub(crate) fn reset_nonce_for_key(key: (u64, u64, i32)) {
+    let mut map = last_nonces().lock().unwrap_or_else(|e| e.into_inner());
+    touched_nonce_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
+    map.remove(&key);
+}
+
 /// Check if `LAST_NONCES` already holds a cached nonce for `key`.
 pub(crate) fn has_cached_nonce(key: (u64, u64, i32)) -> bool {
     last_nonces()
@@ -707,6 +718,7 @@ impl LighterAdapter {
     /// precision → integer amounts → nonce → sign → sendTx →
     /// (best-effort) resolve the order index.
     pub(crate) async fn place_order_lighter(&self, req: OrderRequest) -> VenueResult<Order> {
+        self.ensure_trading_ready()?;
         if req.reduce_only {
             self.check_cool_risk_reducing()?;
         } else {
@@ -1047,6 +1059,7 @@ impl LighterAdapter {
         order_id: &str,
         symbol: &str,
     ) -> VenueResult<()> {
+        self.ensure_trading_ready()?;
         self.check_cool_risk_reducing()?;
         if symbol.is_empty() {
             return Err(VenueError::rejected("撤单缺少标的".to_string()));
@@ -1214,6 +1227,7 @@ impl LighterAdapter {
     /// preserving isolated margin mode (`margin_mode = 1`) when an existing
     /// cached position for `symbol` is isolated; otherwise defaults to cross (`0`).
     pub(crate) async fn set_leverage_lighter(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
+        self.ensure_trading_ready()?;
         self.check_cool()?;
         if symbol.is_empty() {
             return Err(VenueError::rejected("设置杠杆缺少标的".to_string()));
@@ -1631,7 +1645,7 @@ mod tests {
             0,
             4,
             Arc::new(
-                LighterSigner::new(304, 4, 0, format!("0x{}", "11".repeat(40))).unwrap(),
+                LighterSigner::new(super::super::LighterNetwork::Mainnet, 4, 0, format!("0x{}", "11".repeat(40))).unwrap(),
             ),
         )
     }

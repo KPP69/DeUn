@@ -30,6 +30,7 @@ pub mod tx;
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -78,6 +79,15 @@ impl LighterNetwork {
         match self {
             LighterNetwork::Mainnet => "USDC",
             LighterNetwork::Robinhood => "USDG",
+        }
+    }
+
+    /// Explicit ECDSA address derivation domain prefix (isolated by network enum,
+    /// never inferred from `chain_id`, because both testnets share `chain_id = 300`).
+    pub fn ecdsa_domain_prefix(&self) -> &'static [u8] {
+        match self {
+            LighterNetwork::Mainnet => b"LIGHTER_L2_ECDSA_V1",
+            LighterNetwork::Robinhood => b"LIGHTER_RH_ECDSA_V1",
         }
     }
 }
@@ -157,6 +167,13 @@ pub struct LighterAdapter {
     pub(crate) ws_rpc: crate::venues::common::WsRpcHub,
     /// Monotonic RPC request id counter.
     pub(crate) ws_rpc_seq: std::sync::atomic::AtomicU64,
+    /// Read-only account/position connectivity (independent of trading key validity).
+    pub(crate) readonly_connected: Arc<AtomicBool>,
+    /// Fail-closed trading readiness: true only after `/api/v1/apikeys` confirms
+    /// an active, non-revoked key matching the local signer.
+    pub(crate) trading_ready: Arc<AtomicBool>,
+    /// Human-readable reason when `trading_ready` is false.
+    pub(crate) trading_block_reason: Arc<Mutex<Option<String>>>,
 }
 
 impl Deref for LighterAdapter {
@@ -190,7 +207,51 @@ impl LighterAdapter {
             client_index_to_cloid: Mutex::new(ClientIndexMap::default()),
             ws_rpc: crate::venues::common::WsRpcHub::new(),
             ws_rpc_seq: std::sync::atomic::AtomicU64::new(1),
+            readonly_connected: Arc::new(AtomicBool::new(false)),
+            trading_ready: Arc::new(AtomicBool::new(false)),
+            trading_block_reason: Arc::new(Mutex::new(Some(
+                "Lighter API Key 尚未完成启动校验，已阻断下单".to_string(),
+            ))),
         }
+    }
+
+    pub fn is_readonly_connected(&self) -> bool {
+        self.readonly_connected.load(Ordering::SeqCst)
+    }
+
+    pub fn is_trading_ready(&self) -> bool {
+        self.trading_ready.load(Ordering::SeqCst)
+    }
+
+    pub fn trading_block_reason(&self) -> Option<String> {
+        self.trading_block_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_trading_ready(&self, ready: bool, reason: Option<String>) {
+        self.trading_ready.store(ready, Ordering::SeqCst);
+        *self
+            .trading_block_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = if ready { None } else { reason };
+    }
+
+    pub(crate) fn ensure_trading_ready(&self) -> crate::core::error::VenueResult<()> {
+        if self.trading_ready.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let reason = self.trading_block_reason().unwrap_or_else(|| {
+            "Lighter API Key 未通过启动校验或已被吊销，已阻断下单".to_string()
+        });
+        Err(crate::core::error::VenueError::rejected(reason))
+    }
+
+    /// Key rotation helper: resets ONLY the local nonce cache for this key slot,
+    /// preserving all tracked orders in `OrderStore`.
+    pub fn reset_local_nonce_cache(&self) {
+        order::reset_nonce_for_key(self.nonce_key());
     }
 
     pub fn with_catalog(mut self, catalog: Arc<crate::market::catalog::MarketCatalog>) -> Self {
@@ -420,14 +481,17 @@ impl Venue for LighterVenue {
             .get("api_key_private_key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "保存的凭证缺少 API Key 私钥".to_string())?;
-        // Normalize and validate scalar here so a bad key fails at build time.
+        // Normalize and validate key here so a bad key fails at build time.
         let api_key = sign::normalize_api_key(api_key)?;
         let signer = Arc::new(LighterSigner::new(
-            self.network.chain_id() as i32,
+            self.network,
             api_key_index,
             account_index_i64,
             api_key,
         )?);
+        // Key rotation / rebuild resets only the local nonce cache for this slot,
+        // never clearing `OrderStore`.
+        order::reset_nonce_for_key((self.network.chain_id(), index, api_key_index));
         Ok(Arc::new(
             LighterAdapter::new(
                 VenueBase::from_venue(self, ctx),
