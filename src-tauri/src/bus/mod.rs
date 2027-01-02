@@ -330,7 +330,7 @@ impl EventBus {
             if let Some(sid) = slot.slot_id {
                 self.bbo.clear_slot(sid, adapter_id, slot.wanted.load(Ordering::Acquire));
             }
-            if Arc::strong_count(slot) == 1 {
+            if Arc::strong_count(slot) == 1 && Arc::strong_count(&slot.notify) == 1 {
                 s.remove(&key);
             }
         }
@@ -346,7 +346,7 @@ impl EventBus {
                 if let Some(sid) = slot.slot_id {
                     self.bbo.clear_slot(sid, adapter_id, slot.wanted.load(Ordering::Acquire));
                 }
-                Arc::strong_count(slot) > 1
+                Arc::strong_count(slot) > 1 || Arc::strong_count(&slot.notify) > 1
             } else {
                 true
             }
