@@ -3865,3 +3865,207 @@ fn inv_arbiter_symmetry_and_hysteresis() {
         "expired rival bid outside yield window must not block acquisition: {res_expired:?}"
     );
 }
+
+// ============================================================================
+// PR-2: OrderStore Randomized Strong-Oracle Property Test
+// ============================================================================
+
+#[test]
+fn formal_pr2_order_store_randomized_oracle_invariants() {
+    use deun_lib::core::types::{OrderInfo, OrderStatus};
+    use deun_lib::store::orders::OrderStore;
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    fn make_order(
+        cloid: &str,
+        oid: &str,
+        account_id: &str,
+        origin: &str,
+        status: OrderStatus,
+        ts: i64,
+    ) -> OrderInfo {
+        OrderInfo {
+            client_order_id: cloid.to_string(),
+            order_id: oid.to_string(),
+            account_id: account_id.to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "ioc".to_string(),
+            price: Some(100.0),
+            quantity: 1.0,
+            filled_quantity: if status == OrderStatus::Filled { 1.0 } else { 0.0 },
+            remaining_quantity: if status == OrderStatus::Filled { 0.0 } else { 1.0 },
+            average_fill_price: if status == OrderStatus::Filled { Some(100.0) } else { None },
+            status,
+            reduce_only: false,
+            tpsl: None,
+            trigger_px: None,
+            is_position_tpsl: false,
+            origin: origin.to_string(),
+            error: None,
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+
+    let mut seed: u64 = 0xD301_C101_D510_7002;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let store = OrderStore::new();
+    let mut oracle: HashMap<String, OrderInfo> = HashMap::new();
+    let mut term_fifo: VecDeque<String> = VecDeque::new();
+    let accounts = ["acc_1", "acc_2", "acc_3"];
+    let origins = ["strategy:s1", "strategy:s2", "manual"];
+    let statuses = [
+        OrderStatus::Pending,
+        OrderStatus::Submitted,
+        OrderStatus::Open,
+        OrderStatus::Unresolved,
+        OrderStatus::Filled,
+        OrderStatus::Canceled,
+        OrderStatus::Failed,
+    ];
+
+    for step in 0..700i64 {
+        let op = next_u64() % 10;
+        let acc = accounts[(next_u64() as usize) % accounts.len()];
+        let origin = origins[(next_u64() as usize) % origins.len()];
+        let ts = 1_000_000 + step * 10;
+
+        match op {
+            0..=4 => {
+                let id_idx = (next_u64() % 620) as usize;
+                let cloid = format!("cloid_{id_idx}");
+                let oid = if next_u64() % 4 == 0 {
+                    format!("oid_shared_{}", next_u64() % 12)
+                } else {
+                    format!("oid_{id_idx}")
+                };
+                let st = statuses[(next_u64() as usize) % statuses.len()];
+                let existing = oracle.get(&cloid).cloned();
+                if let Some(prev) = existing {
+                    let use_acc = if next_u64() % 5 == 0 { acc } else { prev.account_id.as_str() };
+                    let info = make_order(&cloid, &oid, use_acc, &prev.origin, st, ts);
+                    store.insert(info.clone());
+                    if use_acc == prev.account_id && !prev.status.is_terminal() {
+                        let mut merged = info;
+                        if prev.filled_quantity > merged.filled_quantity {
+                            merged.filled_quantity = prev.filled_quantity;
+                            merged.remaining_quantity = (merged.quantity - merged.filled_quantity).max(0.0);
+                        }
+                        if merged.status.is_terminal() {
+                            term_fifo.push_back(cloid.clone());
+                        }
+                        oracle.insert(cloid.clone(), merged);
+                    }
+                } else {
+                    let info = make_order(&cloid, &oid, acc, origin, st, ts);
+                    store.insert(info.clone());
+                    if info.status.is_terminal() {
+                        term_fifo.push_back(cloid.clone());
+                    }
+                    oracle.insert(cloid.clone(), info);
+                }
+                while term_fifo.len() > 500 {
+                    if let Some(evicted) = term_fifo.pop_front() {
+                        oracle.remove(&evicted);
+                    }
+                }
+            }
+            5..=6 => {
+                let id_idx = (next_u64() % 620) as usize;
+                let cloid = format!("cloid_{id_idx}");
+                store.remove_if_pending(&cloid);
+                if oracle.get(&cloid).is_some_and(|o| o.status == OrderStatus::Pending) {
+                    oracle.remove(&cloid);
+                }
+            }
+            7..=8 => {
+                let id_idx = (next_u64() % 620) as usize;
+                let cloid = format!("cloid_{id_idx}");
+                let res = store.fail_if_still_in(
+                    &cloid,
+                    &[OrderStatus::Submitted, OrderStatus::Unresolved],
+                    0,
+                    "oracle_timeout".to_string(),
+                );
+                if let Some(cur) = oracle.get_mut(&cloid) {
+                    if matches!(cur.status, OrderStatus::Submitted | OrderStatus::Unresolved)
+                        && cur.filled_quantity == 0.0
+                        && cur.average_fill_price.is_none()
+                    {
+                        assert!(res.is_some(), "expected fail_if_still_in to succeed for {cloid}");
+                        cur.status = OrderStatus::Failed;
+                        term_fifo.push_back(cloid.clone());
+                        while term_fifo.len() > 500 {
+                            if let Some(evicted) = term_fifo.pop_front() {
+                                oracle.remove(&evicted);
+                            }
+                        }
+                    } else {
+                        assert!(res.is_none());
+                    }
+                } else {
+                    assert!(res.is_none());
+                }
+            }
+            _ => {
+                if step % 150 == 0 {
+                    store.remove_account(acc);
+                    let drop_cloids: HashSet<String> = oracle
+                        .iter()
+                        .filter(|(_, o)| o.account_id == acc)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    oracle.retain(|_, o| o.account_id != acc);
+                    term_fifo.retain(|c| !drop_cloids.contains(c));
+                }
+            }
+        }
+
+        let store_open: HashSet<String> = store
+            .list_open()
+            .into_iter()
+            .map(|o| o.client_order_id)
+            .collect();
+        let oracle_open: HashSet<String> = oracle
+            .values()
+            .filter(|o| !o.status.is_terminal())
+            .map(|o| o.client_order_id.clone())
+            .collect();
+        assert_eq!(store_open, oracle_open, "list_open mismatch at step {step}");
+
+        for a in accounts {
+            let exp_active = oracle
+                .values()
+                .any(|o| o.account_id == a && !o.status.is_terminal());
+            assert_eq!(store.has_active_for_account(a), exp_active);
+            let got_acc_open: HashSet<String> = store
+                .list_open_for_account(a)
+                .into_iter()
+                .map(|o| o.client_order_id)
+                .collect();
+            let exp_acc_open: HashSet<String> = oracle
+                .values()
+                .filter(|o| o.account_id == a && !o.status.is_terminal())
+                .map(|o| o.client_order_id.clone())
+                .collect();
+            assert_eq!(got_acc_open, exp_acc_open);
+        }
+        for orig in origins {
+            let exp_unres = oracle
+                .values()
+                .any(|o| o.origin == orig && o.status == OrderStatus::Unresolved);
+            assert_eq!(store.has_any_unresolved_for_origin(orig), exp_unres);
+        }
+
+        let term_count = store.list().into_iter().filter(|o| o.status.is_terminal()).count();
+        assert!(term_count <= 500, "terminal count exceeded 500: {term_count}");
+    }
+}

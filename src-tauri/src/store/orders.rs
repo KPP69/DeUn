@@ -55,19 +55,87 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-/// Cohesive primary order map + O(1) secondary indexes + terminal FIFO eviction queue.
-/// All four structures mutate atomically under one `RwLock` (lock order #1).
+/// Zero-dependency slot for `(account_id, order_id) -> client_order_id(s)` index:
+/// avoids `Vec` heap allocation in the 99.99% single-cloid case while supporting
+/// O(1) removal without O(N) full-store scans when multiple cloids alias one oid.
+#[derive(Debug, Clone)]
+enum CloidSlot {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl CloidSlot {
+    #[inline]
+    fn insert(&mut self, cloid: String) {
+        match self {
+            Self::One(existing) => {
+                if existing != &cloid {
+                    let prev = std::mem::take(existing);
+                    *self = Self::Many(vec![prev, cloid]);
+                }
+            }
+            Self::Many(list) => {
+                if let Some(pos) = list.iter().position(|c| c == &cloid) {
+                    if pos + 1 != list.len() {
+                        list.remove(pos);
+                        list.push(cloid);
+                    }
+                } else {
+                    list.push(cloid);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, cloid: &str) -> bool {
+        match self {
+            Self::One(existing) => existing == cloid,
+            Self::Many(list) => {
+                list.retain(|c| c != cloid);
+                match list.len() {
+                    0 => true,
+                    1 => {
+                        if let Some(only) = list.pop() {
+                            *self = Self::One(only);
+                        }
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn latest(&self) -> Option<&str> {
+        match self {
+            Self::One(c) => Some(c.as_str()),
+            Self::Many(list) => list.last().map(String::as_str),
+        }
+    }
+
+    #[inline]
+    fn for_each<F: FnMut(&str)>(&self, mut f: F) {
+        match self {
+            Self::One(c) => f(c.as_str()),
+            Self::Many(list) => {
+                for c in list {
+                    f(c.as_str());
+                }
+            }
+        }
+    }
+}
+
+/// Cohesive primary order map + O(1) secondary indexes + active set + terminal FIFO queue.
+/// All five structures mutate atomically under one `RwLock` (lock order #1).
 #[derive(Default)]
 struct OrderCore {
     orders: HashMap<String, OrderInfo>,
-    /// B6: secondary index `(account_id, order_id) -> client_order_id` for O(1)
-    /// account-isolated lookups (prevents cross-venue/cross-account oid collisions).
-    oid_to_cloid: HashMap<(String, String), String>,
-    /// O(1) secondary index `(venue_oid_namespace, order_id) -> Vec<account_id>` for
-    /// foreign-owner checks without cross-venue numeric oid collisions.
+    oid_to_cloid: HashMap<(String, String), CloidSlot>,
     oid_owners: HashMap<(String, String), Vec<String>>,
-    /// P4: FIFO queue of terminal order `client_order_id`s for O(1) amortized
-    /// eviction when RAM cap (`MAX_TERMINAL_ORDERS`) is exceeded.
+    active_unresolved: HashSet<String>,
     terminal_queue: VecDeque<String>,
 }
 
@@ -78,12 +146,26 @@ fn oid_namespace(exchange_id: &str) -> &str {
 
 impl OrderCore {
     #[inline]
+    fn sync_active(&mut self, cloid: &str, is_terminal: bool) {
+        if is_terminal {
+            self.active_unresolved.remove(cloid);
+        } else {
+            self.active_unresolved.insert(cloid.to_string());
+        }
+    }
+
+    #[inline]
     fn index_oid(&mut self, exchange_id: &str, account_id: &str, order_id: &str, cloid: &str) {
         if order_id.is_empty() {
             return;
         }
-        self.oid_to_cloid
-            .insert((account_id.to_string(), order_id.to_string()), cloid.to_string());
+        let key = (account_id.to_string(), order_id.to_string());
+        match self.oid_to_cloid.get_mut(&key) {
+            Some(slot) => slot.insert(cloid.to_string()),
+            None => {
+                self.oid_to_cloid.insert(key, CloidSlot::One(cloid.to_string()));
+            }
+        }
         let ns = oid_namespace(exchange_id).to_string();
         let owners = self.oid_owners.entry((ns, order_id.to_string())).or_default();
         if !owners.iter().any(|a| a == account_id) {
@@ -92,17 +174,29 @@ impl OrderCore {
     }
 
     #[inline]
-    fn unindex_oid(&mut self, exchange_id: &str, account_id: &str, order_id: &str) {
+    fn unindex_oid_for_cloid(
+        &mut self,
+        exchange_id: &str,
+        account_id: &str,
+        order_id: &str,
+        cloid: &str,
+    ) {
         if order_id.is_empty() {
             return;
         }
-        self.oid_to_cloid
-            .remove(&(account_id.to_string(), order_id.to_string()));
-        let key = (oid_namespace(exchange_id).to_string(), order_id.to_string());
-        if let Some(owners) = self.oid_owners.get_mut(&key) {
-            owners.retain(|a| a != account_id);
-            if owners.is_empty() {
-                self.oid_owners.remove(&key);
+        let key = (account_id.to_string(), order_id.to_string());
+        let slot_empty = match self.oid_to_cloid.get_mut(&key) {
+            Some(slot) => slot.remove(cloid),
+            None => true,
+        };
+        if slot_empty {
+            self.oid_to_cloid.remove(&key);
+            let owner_key = (oid_namespace(exchange_id).to_string(), order_id.to_string());
+            if let Some(owners) = self.oid_owners.get_mut(&owner_key) {
+                owners.retain(|a| a != account_id);
+                if owners.is_empty() {
+                    self.oid_owners.remove(&owner_key);
+                }
             }
         }
     }
@@ -204,18 +298,24 @@ impl OrderStore {
     /// SQLite `order_history` and enables persistence + `OrderUpdate` push.
     pub fn with_runtime(db: Arc<DataEngine>, bus: EventBus) -> Self {
         let mut initial = HashMap::new();
-        let mut oid_idx = HashMap::new();
+        let mut oid_idx: HashMap<(String, String), CloidSlot> = HashMap::new();
         let mut oid_owners: HashMap<(String, String), Vec<String>> = HashMap::new();
+        let mut active_unresolved: HashSet<String> = HashSet::new();
         let mut hydrated_terminal: Vec<(i64, String)> = Vec::new();
         for o in db.load_order_history(MAX_TERMINAL_ORDERS) {
             if o.status.is_terminal() {
                 hydrated_terminal.push((o.updated_at, o.client_order_id.clone()));
+            } else {
+                active_unresolved.insert(o.client_order_id.clone());
             }
             if !o.order_id.is_empty() {
-                oid_idx.insert(
-                    (o.account_id.clone(), o.order_id.clone()),
-                    o.client_order_id.clone(),
-                );
+                let key = (o.account_id.clone(), o.order_id.clone());
+                match oid_idx.get_mut(&key) {
+                    Some(slot) => slot.insert(o.client_order_id.clone()),
+                    None => {
+                        oid_idx.insert(key, CloidSlot::One(o.client_order_id.clone()));
+                    }
+                }
                 let owners = oid_owners
                     .entry((oid_namespace(&o.exchange_id).to_string(), o.order_id.clone()))
                     .or_default();
@@ -258,6 +358,7 @@ impl OrderStore {
                 orders: initial,
                 oid_to_cloid: oid_idx,
                 oid_owners,
+                active_unresolved,
                 terminal_queue,
             }),
             fills: RwLock::new(FillLedger {
@@ -296,10 +397,16 @@ impl OrderStore {
             .map(|o| o.status.is_terminal())
             .unwrap_or(false);
         if already_terminal {
-            if let Some(n) = crate::core::util::lock_recover(&self.ephemeral)
-                .order_notifiers
-                .remove(cloid)
-            {
+            let removed = {
+                let mut e = crate::core::util::lock_recover(&self.ephemeral);
+                let r = e.order_notifiers.remove(cloid);
+                if e.order_notifiers.is_empty() {
+                    self.has_notifiers
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+                r
+            };
+            if let Some(n) = removed {
                 n.notify_waiters();
             }
             notify.notify_waiters();
@@ -342,16 +449,20 @@ impl OrderStore {
         }
         let order = &effective_order;
         if self.has_notifiers.load(std::sync::atomic::Ordering::Acquire) {
-            let mut e = crate::core::util::lock_recover(&self.ephemeral);
-            if order.status.is_terminal() {
-                if let Some(n) = e.order_notifiers.remove(&order.client_order_id) {
-                    n.notify_waiters();
+            let to_wake: Option<Arc<tokio::sync::Notify>> = {
+                let mut e = crate::core::util::lock_recover(&self.ephemeral);
+                if order.status.is_terminal() {
+                    let removed = e.order_notifiers.remove(&order.client_order_id);
+                    if e.order_notifiers.is_empty() {
+                        self.has_notifiers
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    removed
+                } else {
+                    e.order_notifiers.get(&order.client_order_id).cloned()
                 }
-                if e.order_notifiers.is_empty() {
-                    self.has_notifiers
-                        .store(false, std::sync::atomic::Ordering::Release);
-                }
-            } else if let Some(n) = e.order_notifiers.get(&order.client_order_id) {
+            };
+            if let Some(n) = to_wake {
                 n.notify_waiters();
             }
         }
@@ -373,21 +484,10 @@ impl OrderStore {
     /// queue and update `terminal_count` under the caller's `OrderCore` write guard.
     #[inline]
     fn push_terminal_order_locked(&self, core: &mut OrderCore, cloid: &str) {
+        core.active_unresolved.remove(cloid);
         core.terminal_queue.push_back(cloid.to_string());
         self.terminal_count
             .store(core.terminal_queue.len(), std::sync::atomic::Ordering::Release);
-    }
-
-    #[inline]
-    fn unindex_oid_if_unused(core: &mut OrderCore, exchange_id: &str, account_id: &str, oid: &str) {
-        if !oid.is_empty()
-            && !core
-                .orders
-                .values()
-                .any(|o| o.account_id == account_id && o.order_id == oid)
-        {
-            core.unindex_oid(exchange_id, account_id, oid);
-        }
     }
 
     fn remove_order_fills_locked(
@@ -449,7 +549,13 @@ impl OrderStore {
                     break;
                 };
                 if let Some(removed) = core.orders.remove(&key) {
-                    Self::unindex_oid_if_unused(&mut core, &removed.exchange_id, &removed.account_id, &removed.order_id);
+                    core.active_unresolved.remove(&key);
+                    core.unindex_oid_for_cloid(
+                        &removed.exchange_id,
+                        &removed.account_id,
+                        &removed.order_id,
+                        &key,
+                    );
                     dropped.push((key, removed.order_id, removed.account_id));
                 }
             }
@@ -564,7 +670,7 @@ impl OrderStore {
                     push_alias(cand, &canonical);
                 }
             }
-            if let Some(cloid) = core
+            if let Some(slot) = core
                 .oid_to_cloid
                 .get(&(account_id.to_string(), cand.to_string()))
             {
@@ -572,7 +678,7 @@ impl OrderStore {
                     let prev = std::mem::replace(&mut canonical, cand.to_string());
                     push_alias(&prev, &canonical);
                 }
-                push_alias(cloid, &canonical);
+                slot.for_each(|cloid| push_alias(cloid, &canonical));
             }
         }
         for cand in candidates.into_iter().flatten() {
@@ -826,10 +932,11 @@ impl OrderStore {
                 if need_clone {
                     post_insert_info = Some(info.clone());
                 }
-                core.orders.insert(cloid_key, info);
+                core.sync_active(&cloid_key, is_term);
                 if let Some((old_ex, old_acc, old_oid)) = prev_owner {
-                    Self::unindex_oid_if_unused(&mut core, &old_ex, &old_acc, &old_oid);
+                    core.unindex_oid_for_cloid(&old_ex, &old_acc, &old_oid, &cloid_key);
                 }
+                core.orders.insert(cloid_key, info);
                 is_term && self.terminal_count.load(std::sync::atomic::Ordering::Acquire) > MAX_TERMINAL_ORDERS
             } else {
                 false
@@ -871,11 +978,14 @@ impl OrderStore {
         min_age_ms: i64,
         error_message: String,
     ) -> Option<OrderInfo> {
-        if self.is_in_flight(client_order_id) {
-            return None;
-        }
         let transitioned = {
             let mut core = crate::core::util::write_recover(&self.core);
+            if crate::core::util::lock_recover(&self.ephemeral)
+                .in_flight_writes
+                .contains(client_order_id)
+            {
+                return None;
+            }
             let cur = core.orders.get_mut(client_order_id)?;
             if !allowed.contains(&cur.status) {
                 return None;
@@ -944,11 +1054,14 @@ impl OrderStore {
         min_age_ms: i64,
         reason: String,
     ) -> Option<OrderInfo> {
-        if self.is_in_flight(client_order_id) {
-            return None;
-        }
         let transitioned = {
             let mut core = crate::core::util::write_recover(&self.core);
+            if crate::core::util::lock_recover(&self.ephemeral)
+                .in_flight_writes
+                .contains(client_order_id)
+            {
+                return None;
+            }
             let cur = core.orders.get_mut(client_order_id)?;
             if cur.status.is_terminal() || cur.status == OrderStatus::Pending {
                 return None;
@@ -997,9 +1110,14 @@ impl OrderStore {
 
     #[cfg(test)]
     pub(crate) fn test_overwrite_order(&self, info: OrderInfo) {
-        crate::core::util::write_recover(&self.core)
-            .orders
-            .insert(info.client_order_id.clone(), info);
+        let mut core = crate::core::util::write_recover(&self.core);
+        let is_term = info.status.is_terminal();
+        let cloid = info.client_order_id.clone();
+        if !info.order_id.is_empty() {
+            core.index_oid(&info.exchange_id, &info.account_id, &info.order_id, &cloid);
+        }
+        core.sync_active(&cloid, is_term);
+        core.orders.insert(cloid, info);
     }
 
     /// Remove `cloid` ONLY if it is still in `OrderStatus::Pending` (used by
@@ -1011,7 +1129,15 @@ impl OrderStore {
             .get(cloid)
             .is_some_and(|o| o.status == OrderStatus::Pending)
         {
-            core.orders.remove(cloid);
+            if let Some(removed) = core.orders.remove(cloid) {
+                core.active_unresolved.remove(cloid);
+                core.unindex_oid_for_cloid(
+                    &removed.exchange_id,
+                    &removed.account_id,
+                    &removed.order_id,
+                    cloid,
+                );
+            }
         }
     }
 
@@ -1039,13 +1165,15 @@ impl OrderStore {
             return None;
         }
         let core = crate::core::util::read_recover(&self.core);
-        if let Some(cloid) = core
+        if let Some(slot) = core
             .oid_to_cloid
             .get(&(account_id.to_string(), oid.to_string()))
         {
-            if let Some(order) = core.orders.get(cloid) {
-                if order.account_id == account_id {
-                    return Some(order.clone());
+            if let Some(cloid) = slot.latest() {
+                if let Some(order) = core.orders.get(cloid) {
+                    if order.account_id == account_id {
+                        return Some(order.clone());
+                    }
                 }
             }
         }
@@ -1099,10 +1227,9 @@ impl OrderStore {
     /// child orders), excluding resting TP/SL protection orders (`trigger_px.is_some()`)
     /// and `Unresolved` (checked separately).
     pub fn has_active_for_origin(&self, origin: &str) -> bool {
-        crate::core::util::read_recover(&self.core)
-            .orders
-            .values()
-            .any(|o| {
+        let core = crate::core::util::read_recover(&self.core);
+        core.active_unresolved.iter().any(|cloid| {
+            core.orders.get(cloid).is_some_and(|o| {
                 origin_matches_prefix(&o.origin, origin)
                     && o.trigger_px.is_none()
                     && matches!(
@@ -1113,14 +1240,17 @@ impl OrderStore {
                             | OrderStatus::PartiallyFilled
                     )
             })
+        })
     }
 
     /// True when `account_id` has any non-terminal order in the store.
     pub fn has_active_for_account(&self, account_id: &str) -> bool {
-        crate::core::util::read_recover(&self.core)
-            .orders
-            .values()
-            .any(|o| o.account_id == account_id && !o.status.is_terminal())
+        let core = crate::core::util::read_recover(&self.core);
+        core.active_unresolved.iter().any(|cloid| {
+            core.orders
+                .get(cloid)
+                .is_some_and(|o| o.account_id == account_id && !o.status.is_terminal())
+        })
     }
 
     /// Zero-clone check whether `origin_prefix` (exact or `"{prefix}:"`) owns any order
@@ -1131,22 +1261,23 @@ impl OrderStore {
         account_id: &str,
         symbol: &str,
     ) -> bool {
-        crate::core::util::read_recover(&self.core)
-            .orders
-            .values()
-            .any(|o| {
+        let core = crate::core::util::read_recover(&self.core);
+        core.active_unresolved.iter().any(|cloid| {
+            core.orders.get(cloid).is_some_and(|o| {
                 !o.status.is_terminal()
                     && o.account_id == account_id
                     && o.symbol.eq_ignore_ascii_case(symbol)
                     && origin_matches_prefix(&o.origin, origin_prefix)
             })
+        })
     }
 
-    /// Non-terminal orders for a single `account_id` (filters under read lock, zero full-store sort).
+    /// Non-terminal orders for a single `account_id` (O(active), zero full-store scan).
     pub fn list_open_for_account(&self, account_id: &str) -> Vec<OrderInfo> {
-        crate::core::util::read_recover(&self.core)
-            .orders
-            .values()
+        let core = crate::core::util::read_recover(&self.core);
+        core.active_unresolved
+            .iter()
+            .filter_map(|cloid| core.orders.get(cloid))
             .filter(|o| o.account_id == account_id && !o.status.is_terminal())
             .cloned()
             .collect()
@@ -1160,16 +1291,19 @@ impl OrderStore {
         min_age_ms: i64,
         in_flight_grace_ms: i64,
     ) -> Vec<OrderInfo> {
-        let candidates: Vec<OrderInfo> = crate::core::util::read_recover(&self.core)
-            .orders
-            .values()
-            .filter(|o| {
-                o.account_id == account_id
-                    && matches!(o.status, OrderStatus::Unresolved | OrderStatus::Submitted)
-                    && now_ms.saturating_sub(o.updated_at) > min_age_ms
-            })
-            .cloned()
-            .collect();
+        let candidates: Vec<OrderInfo> = {
+            let core = crate::core::util::read_recover(&self.core);
+            core.active_unresolved
+                .iter()
+                .filter_map(|cloid| core.orders.get(cloid))
+                .filter(|o| {
+                    o.account_id == account_id
+                        && matches!(o.status, OrderStatus::Unresolved | OrderStatus::Submitted)
+                        && now_ms.saturating_sub(o.updated_at) > min_age_ms
+                })
+                .cloned()
+                .collect()
+        };
         candidates
             .into_iter()
             .filter(|o| {
@@ -1225,6 +1359,8 @@ impl OrderStore {
             }
             if !cloid_set.is_empty() {
                 core.orders.retain(|_, o| o.account_id != account_id);
+                core.active_unresolved
+                    .retain(|cloid| !cloid_set.contains(cloid));
                 core.terminal_queue
                     .retain(|cloid| !cloid_set.contains(cloid));
                 self.terminal_count
@@ -1291,7 +1427,8 @@ impl OrderStore {
         gate_ms: i64,
     ) -> Option<(String, u64)> {
         let guard = crate::core::util::read_recover(&self.core);
-        guard.orders.values().find_map(|o| {
+        guard.active_unresolved.iter().find_map(|cloid| {
+            let o = guard.orders.get(cloid)?;
             let age = now - o.updated_at;
             (origin_matches_prefix(&o.origin, origin)
                 && o.status == OrderStatus::Unresolved
@@ -1314,12 +1451,15 @@ impl OrderStore {
     /// Non-terminal records (Open / PartiallyFilled / Submitted /
     /// Unresolved), newest first (P7: filter under read lock before cloning).
     pub fn list_open(&self) -> Vec<OrderInfo> {
-        let mut out: Vec<OrderInfo> = crate::core::util::read_recover(&self.core)
-            .orders
-            .values()
+        let core = crate::core::util::read_recover(&self.core);
+        let mut out: Vec<OrderInfo> = core
+            .active_unresolved
+            .iter()
+            .filter_map(|cloid| core.orders.get(cloid))
             .filter(|o| !o.status.is_terminal())
             .cloned()
             .collect();
+        drop(core);
         out.sort_by_key(|o| -o.created_at);
         out
     }
@@ -1349,10 +1489,12 @@ impl OrderStore {
     /// child orders) is currently in `OrderStatus::Unresolved` (age-unbounded:
     /// never expires at 60s).
     pub fn has_any_unresolved_for_origin(&self, origin: &str) -> bool {
-        crate::core::util::read_recover(&self.core)
-            .orders
-            .values()
-            .any(|o| origin_matches_prefix(&o.origin, origin) && o.status == OrderStatus::Unresolved)
+        let core = crate::core::util::read_recover(&self.core);
+        core.active_unresolved.iter().any(|cloid| {
+            core.orders
+                .get(cloid)
+                .is_some_and(|o| origin_matches_prefix(&o.origin, origin) && o.status == OrderStatus::Unresolved)
+        })
     }
 
     /// All recorded fills, newest first.
@@ -2241,12 +2383,13 @@ impl OrderStore {
     /// resubmitting it would be a duplicate while its outcome is pending/unknown.
     /// Resting `Open` / `PartiallyFilled` orders (once no longer in-flight) are allowed.
     fn find_unresolved_duplicate_locked(
-        orders: &HashMap<String, OrderInfo>,
+        core: &OrderCore,
         in_flight: Option<&HashSet<String>>,
         q: &DuplicateOrderQuery<'_>,
     ) -> Option<String> {
-        orders
-            .values()
+        core.active_unresolved
+            .iter()
+            .filter_map(|cloid| core.orders.get(cloid))
             .find(|o| {
                 let status_blocks = !o.status.is_terminal()
                     && (matches!(
@@ -2286,9 +2429,9 @@ impl OrderStore {
     }
 
     pub fn has_unresolved_duplicate(&self, q: &DuplicateOrderQuery<'_>) -> Option<String> {
-        let in_flight = self.snapshot_in_flight();
         let core = crate::core::util::read_recover(&self.core);
-        Self::find_unresolved_duplicate_locked(&core.orders, in_flight.as_ref(), q)
+        let in_flight = self.snapshot_in_flight();
+        Self::find_unresolved_duplicate_locked(&core, in_flight.as_ref(), q)
     }
 
     #[inline]
@@ -2340,8 +2483,9 @@ impl OrderStore {
             let new_cloid = to_store.client_order_id.clone();
             let is_term = to_store.status.is_terminal();
             core.orders.insert(new_cloid.clone(), to_store);
+            core.sync_active(&new_cloid, is_term);
             if let Some((old_ex, old_acc, old_id)) = old_oid {
-                Self::unindex_oid_if_unused(core, &old_ex, &old_acc, &old_id);
+                core.unindex_oid_for_cloid(&old_ex, &old_acc, &old_id, &new_cloid);
             }
             if is_term {
                 self.push_terminal_order_locked(core, &new_cloid);
@@ -2351,9 +2495,11 @@ impl OrderStore {
             }
             return true;
         }
-        if to_store.status.is_terminal() {
+        let is_term = to_store.status.is_terminal();
+        if is_term {
             self.push_terminal_order_locked(core, &to_store.client_order_id);
         }
+        core.sync_active(&to_store.client_order_id, is_term);
         if !to_store.order_id.is_empty() {
             core.index_oid(
                 &to_store.exchange_id,
@@ -2379,7 +2525,6 @@ impl OrderStore {
         dup_price: f64,
     ) -> Result<Option<OrderInfo>, String> {
         sanitize_order_fields(&mut info);
-        let in_flight = self.snapshot_in_flight();
         let inserted = {
             let mut core = crate::core::util::write_recover(&self.core);
             if let Some(prev) = core.orders.get(&info.client_order_id) {
@@ -2396,8 +2541,9 @@ impl OrderStore {
                     return Err(info.client_order_id.clone());
                 }
             }
+            let in_flight = self.snapshot_in_flight();
             if let Some(dup) = Self::find_unresolved_duplicate_locked(
-                &core.orders,
+                &core,
                 in_flight.as_ref(),
                 &Self::duplicate_query_for(&info, dup_price),
             ) {
@@ -2436,9 +2582,9 @@ impl OrderStore {
     ) -> Result<[Option<OrderInfo>; 2], (&'static str, String)> {
         sanitize_order_fields(&mut sl);
         sanitize_order_fields(&mut tp);
-        let in_flight = self.snapshot_in_flight();
         let (sl_inserted, tp_inserted) = {
             let mut core = crate::core::util::write_recover(&self.core);
+            let in_flight = self.snapshot_in_flight();
             for (tag, info, price) in [("sl", &sl, sl_price), ("tp", &tp, tp_price)] {
                 if let Some(prev) = core.orders.get(&info.client_order_id) {
                     if !prev.account_id.is_empty()
@@ -2455,7 +2601,7 @@ impl OrderStore {
                     }
                 }
                 if let Some(dup) = Self::find_unresolved_duplicate_locked(
-                    &core.orders,
+                    &core,
                     in_flight.as_ref(),
                     &Self::duplicate_query_for(info, price),
                 ) {
@@ -2605,12 +2751,13 @@ impl OrderStore {
             } else if !queried.order_id.is_empty() && queried.order_id != "0" {
                 core.oid_to_cloid
                     .get(&(queried.account_id.clone(), queried.order_id.clone()))
+                    .and_then(|slot| slot.latest())
                     .filter(|cloid| {
                         core.orders
                             .get(*cloid)
                             .is_some_and(|s| s.account_id == queried.account_id)
                     })
-                    .cloned()
+                    .map(str::to_string)
             } else {
                 None
             };
@@ -2715,11 +2862,12 @@ impl OrderStore {
                     let oid_to_index = (!merged.order_id.is_empty())
                         .then(|| (merged.exchange_id.clone(), merged.account_id.clone(), merged.order_id.clone()));
                     *stored = merged.clone();
+                    core.sync_active(canonical_key, newly_terminal);
                     if newly_terminal {
                         self.push_terminal_order_locked(&mut core, canonical_key);
                     }
                     if let Some((old_ex, old_acc, old_oid)) = old_oid_to_unindex {
-                        Self::unindex_oid_if_unused(&mut core, &old_ex, &old_acc, &old_oid);
+                        core.unindex_oid_for_cloid(&old_ex, &old_acc, &old_oid, canonical_key);
                     }
                     if let Some((ex, acc, oid)) = oid_to_index {
                         core.index_oid(&ex, &acc, &oid, canonical_key);
@@ -2738,9 +2886,11 @@ impl OrderStore {
             } else {
                 let mut inserted = queried.clone();
                 sanitize_order_fields(&mut inserted);
-                if inserted.status.is_terminal() {
+                let is_term = inserted.status.is_terminal();
+                if is_term {
                     self.push_terminal_order_locked(&mut core, &inserted.client_order_id);
                 }
+                core.sync_active(&inserted.client_order_id, is_term);
                 if !inserted.order_id.is_empty() {
                     core.index_oid(
                         &inserted.exchange_id,
