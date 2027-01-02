@@ -430,6 +430,8 @@ pub fn run() {
             commands::accounts::disconnect_account,
             commands::accounts::list_account_live,
             commands::system::get_runtime_snapshot,
+            commands::system::drain_books_bin,
+            commands::system::get_book_slot_directory,
             commands::system::get_proxy,
             commands::market::search_market_info,
             commands::market::refresh_market_catalog,
@@ -458,6 +460,20 @@ pub fn run() {
             commands::strategy::list_strategy_records,
             commands::strategy::close_strategy_positions
         ])
+        .on_window_event(|window, event| {
+            use tauri::{Emitter, Manager};
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_)
+            ) {
+                let paused = window.is_minimized().unwrap_or(false)
+                    || !window.is_visible().unwrap_or(true);
+                let state = window.state::<AppState>();
+                if state.bus.set_ui_paused(paused) {
+                    let _ = window.emit("book://wake", ());
+                }
+            }
+        })
         .build(tauri::generate_context!())
         .expect("error while building DeUn")
         .run(|app_handle, event| {

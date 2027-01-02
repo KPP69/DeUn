@@ -185,10 +185,8 @@ export default function Sidebar() {
     const onVis = () => {
       if (typeof document !== "undefined" && !document.hidden) tick();
     };
-    const t = setInterval(tick, 15_000);
     document.addEventListener("visibilitychange", onVis);
     return () => {
-      clearInterval(t);
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [refreshStrategies]);

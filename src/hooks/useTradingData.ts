@@ -19,12 +19,10 @@ import type {
 } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import { useStrategyStore } from "../store/useStrategyStore";
-import {
-  isTerminalOrderStatus,
+import { isTerminalOrderStatus,
   sameOrder,
   shouldAcceptOrderUpdate,
-  useLiveStore,
-} from "../store/useLiveStore";
+  useLiveStore, getTerminalTombstonesSnapshot } from "../store/useLiveStore";
 import { useConsoleStore } from "../store/useConsoleStore";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
@@ -605,8 +603,8 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
     const wsTerminalAt = wsTerminalAtRef.current;
     const wsLatestByKey = wsLatestByKeyRef.current;
     const wsSeenAt = wsSeenAtRef.current;
-    const storeTombstones = useLiveStore.getState().terminalTombstones;
-    for (const [k, ts] of Object.entries(storeTombstones)) {
+    const storeTombstones = getTerminalTombstonesSnapshot();
+    for (const [k, ts] of storeTombstones.entries()) {
       const prevTs = wsTerminalAt.get(k);
       if (prevTs === undefined || ts > prevTs) wsTerminalAt.set(k, ts);
     }
@@ -649,8 +647,8 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
       const wsTerminalAt = wsTerminalAtRef.current;
       const wsLatestByKey = wsLatestByKeyRef.current;
       const wsSeenAt = wsSeenAtRef.current;
-      const storeTombstones = state.terminalTombstones;
-      for (const [k, ts] of Object.entries(storeTombstones)) {
+      const storeTombstones = getTerminalTombstonesSnapshot();
+      for (const [k, ts] of storeTombstones.entries()) {
         const prevTs = wsTerminalAt.get(k);
         if (prevTs === undefined || ts > prevTs) wsTerminalAt.set(k, ts);
       }
@@ -840,10 +838,8 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
     const onVis = () => {
       if (typeof document !== "undefined" && !document.hidden) tick();
     };
-    const t = setInterval(tick, 10_000);
     document.addEventListener("visibilitychange", onVis);
     return () => {
-      clearInterval(t);
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [refreshLists, refreshStrategies]);

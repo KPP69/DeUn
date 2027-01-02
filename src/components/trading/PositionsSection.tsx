@@ -813,17 +813,11 @@ const PositionsSection = React.memo(function PositionsSection({
   useEffect(() => {
     if (!hasRotationGroup) return;
     setNowMs(Date.now());
-    const tick = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      setNowMs(Date.now());
-    };
     const onVis = () => {
       if (typeof document !== "undefined" && !document.hidden) setNowMs(Date.now());
     };
-    const t = setInterval(tick, 30_000);
     document.addEventListener("visibilitychange", onVis);
     return () => {
-      clearInterval(t);
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [hasRotationGroup]);

@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import fc from "fast-check";
-import { MAX_ORDER_QUEUE, sameOrder, useLiveStore } from "../useLiveStore";
+import { MAX_ORDER_QUEUE, sameOrder, useLiveStore, clearTerminalTombstones } from "../useLiveStore";
 import { applyOrderUpdates } from "../../hooks/useTradingData";
 import type { OrderInfo, OrderStatus } from "../../lib/types";
 
@@ -213,7 +213,7 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
             filledQuantity: partialQty,
           });
           expect(sameOrder(a, b)).toBe(false);
-          useLiveStore.setState({ terminalTombstones: {} });
+          clearTerminalTombstones();
           useLiveStore.getState().drainOrderUpdates();
           useLiveStore.getState().consumeOrderFillFlag();
           useLiveStore.getState().pushOrderUpdate(a);

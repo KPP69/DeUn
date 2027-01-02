@@ -353,14 +353,11 @@ pub fn spawn_bus_forwarder(
         // 30ms monotonically by `(account_id, client_order_id)`, and pace
         // burst `info`/`debug` `app://log` events every 50ms while keeping
         // `error`/`warn`, AccountLive, and CatalogUpdated immediate.
-        let mut books_dirty = false;
         let mut dirty_orders: std::collections::HashMap<
             (String, String),
             crate::core::types::OrderInfo,
         > = std::collections::HashMap::new();
         let mut log_pacer = LogPacer::default();
-        let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(200));
-        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut order_flush_tick = tokio::time::interval(std::time::Duration::from_millis(30));
         order_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut log_flush_tick =
@@ -368,15 +365,10 @@ pub fn spawn_bus_forwarder(
         log_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = ui_wake.notified(), if !books_dirty => {
-                    books_dirty = true;
-                }
-                _ = flush_tick.tick(), if books_dirty => {
-                    books_dirty = false;
-                    let batch = state.bus.drain_ui_dirty_books();
-                    if !batch.is_empty() {
-                        if let Err(e) = handle.emit("market://books", &batch) {
-                            tracing::debug!("[bus] emit market://books failed: {e}");
+                _ = ui_wake.notified() => {
+                    if !state.bus.is_ui_paused() {
+                        if let Err(e) = handle.emit("book://wake", ()) {
+                            tracing::debug!("[bus] emit book://wake failed: {e}");
                         }
                     }
                 }
@@ -491,6 +483,36 @@ fn build_proxy_state() -> ProxyState {
 #[tauri::command]
 pub fn get_proxy() -> ProxyState {
     build_proxy_state()
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookSlotDirEntry {
+    pub slot_id: u32,
+    pub adapter_id: String,
+    pub symbol: String,
+}
+
+/// Native 60 Hz binary BBO drain (PR-5): `8B` header + `40B`/slot LE buffer via `tauri::ipc::Response`.
+#[tauri::command]
+pub fn drain_books_bin(state: tauri::State<'_, AppState>) -> tauri::ipc::Response {
+    tauri::ipc::Response::new(state.bus.bbo.drain_ui_dirty_bin())
+}
+
+/// Directory mapping `slotId -> (adapterId, symbol)` for decoding `drain_books_bin`.
+#[tauri::command]
+pub fn get_book_slot_directory(state: tauri::State<'_, AppState>) -> Vec<BookSlotDirEntry> {
+    state
+        .bus
+        .bbo
+        .directory_snapshot()
+        .into_iter()
+        .map(|m| BookSlotDirEntry {
+            slot_id: m.slot_id,
+            adapter_id: m.adapter_id.to_string(),
+            symbol: m.symbol.to_string(),
+        })
+        .collect()
 }
 
 #[cfg(test)]

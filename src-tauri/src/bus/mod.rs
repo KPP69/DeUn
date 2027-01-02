@@ -122,6 +122,7 @@ type ExchangeDirtyMap = HashMap<String, Arc<ArcSwap<DirtyBitmap>>>;
 pub struct EventBus {
     control_tx: broadcast::Sender<AppEvent>,
     pub bbo: Arc<BboTable>,
+    ui_paused: Arc<AtomicBool>,
     dirty: Arc<ArcSwap<DirtyBitmap>>,
     exchange_dirty: Arc<RwLock<ExchangeDirtyMap>>,
     slots: Arc<RwLock<BookSlotMap>>,
@@ -137,6 +138,7 @@ impl EventBus {
         Self {
             control_tx,
             bbo: Arc::new(BboTable::new()),
+            ui_paused: Arc::new(AtomicBool::new(false)),
             dirty: Arc::new(ArcSwap::from_pointee(DirtyBitmap::new())),
             exchange_dirty: Default::default(),
             slots: Default::default(),
@@ -244,6 +246,21 @@ impl EventBus {
     /// Wakeup handle signaled whenever any `BboTable` slot becomes dirty for UI drain.
     pub fn ui_wake_notify(&self) -> Arc<Notify> {
         self.bbo.ui_wake_notify()
+    }
+
+    pub fn is_ui_paused(&self) -> bool {
+        self.ui_paused.load(Ordering::Acquire)
+    }
+
+    /// Update UI minimized/hidden pause state. On transition from paused -> visible,
+    /// marks all registered BBO slots dirty so the UI performs a full binary resync.
+    pub fn set_ui_paused(&self, paused: bool) -> bool {
+        let prev = self.ui_paused.swap(paused, Ordering::AcqRel);
+        if prev && !paused {
+            self.bbo.mark_all_ui_dirty();
+            return true;
+        }
+        false
     }
 
     /// Drain dirty BBO slots as 1-level `OrderBook` summaries (zero `book_tx` broadcast).

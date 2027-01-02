@@ -93,6 +93,37 @@ export function mergeBookUpdate(
   return next;
 }
 
+/** Module-level LRU map for terminal order tombstones (kept outside Zustand state to prevent redraws). */
+const terminalTombstonesLru = new Map<string, number>();
+
+export function clearTerminalTombstones() {
+  terminalTombstonesLru.clear();
+}
+
+export function getTerminalTombstonesSnapshot(): ReadonlyMap<string, number> {
+  return terminalTombstonesLru;
+}
+
+function getActiveTombstoneTs(key: string, now: number): number | undefined {
+  const ts = terminalTombstonesLru.get(key);
+  if (ts === undefined) return undefined;
+  if (now - ts > TERMINAL_TOMBSTONE_TTL_MS) {
+    terminalTombstonesLru.delete(key);
+    return undefined;
+  }
+  return ts;
+}
+
+function recordTerminalTombstone(key: string, ts: number) {
+  terminalTombstonesLru.delete(key);
+  terminalTombstonesLru.set(key, ts);
+  while (terminalTombstonesLru.size > MAX_TERMINAL_TOMBSTONES) {
+    const oldest = terminalTombstonesLru.keys().next().value;
+    if (oldest === undefined) break;
+    terminalTombstonesLru.delete(oldest);
+  }
+}
+
 type S = {
   live: Record<string, AccountLive>;
   /** Tombstone timestamps (ms) for removed/disconnected accounts so older hydration batches cannot resurrect them. */
@@ -100,8 +131,6 @@ type S = {
   books: Record<string, OrderBook>;
   /** Bounded, coalesced FIFO queue of `order://update` events (N10 + H17/P11). */
   orderUpdateQueue: OrderInfo[];
-  /** Bounded TTL map of terminal order tombstones recorded BEFORE eviction so REST snapshots cannot resurrect them. */
-  terminalTombstones: Record<string, number>;
   /** Preserves fill-refresh signal even if queue coalesces/trims while off TradingPage. */
   orderUpdateSawFill: boolean;
   orderUpdateSeq: number;
@@ -172,7 +201,6 @@ export const useLiveStore = create<S>((set, get) => {
     books: {},
 
     orderUpdateQueue: [],
-    terminalTombstones: {},
     orderUpdateSawFill: false,
     orderUpdateSeq: 0,
     setLive: (a, force = false) => {
@@ -267,37 +295,21 @@ export const useLiveStore = create<S>((set, get) => {
     },
     pushOrderUpdate: (o) =>
       set((s) => {
+        const now = Date.now();
         if (!isTerminalOrderStatus(o.status)) {
-          const cutoff = Date.now() - TERMINAL_TOMBSTONE_TTL_MS;
           for (const id of [o.clientOrderId, o.orderId]) {
             if (!id) continue;
-            const ts = s.terminalTombstones[`${o.accountId}:${id}`];
-            if (ts !== undefined && ts >= cutoff) return s;
+            if (getActiveTombstoneTs(`${o.accountId}:${id}`, now) !== undefined) return s;
           }
         }
         const existingMatches = s.orderUpdateQueue.filter((x) => sameOrder(x, o));
         if (existingMatches.some((prev) => !shouldAcceptOrderUpdate(prev, o))) {
           return s;
         }
-        let nextTombstones = s.terminalTombstones;
         if (isTerminalOrderStatus(o.status)) {
-          const now = Date.now();
-          const cutoff = now - TERMINAL_TOMBSTONE_TTL_MS;
-          const tombTs = now;
-          nextTombstones = {};
-          for (const [k, ts] of Object.entries(s.terminalTombstones)) {
-            if (ts >= cutoff) nextTombstones[k] = ts;
-          }
           for (const id of [o.clientOrderId, o.orderId]) {
             if (!id) continue;
-            const key = `${o.accountId}:${id}`;
-            delete nextTombstones[key];
-            nextTombstones[key] = tombTs;
-          }
-          const keys = Object.keys(nextTombstones);
-          if (keys.length > MAX_TERMINAL_TOMBSTONES) {
-            const excess = keys.length - MAX_TERMINAL_TOMBSTONES;
-            for (let i = 0; i < excess; i++) delete nextTombstones[keys[i]];
+            recordTerminalTombstone(`${o.accountId}:${id}`, now);
           }
         }
         const isFillOrder = (x: OrderInfo) =>
@@ -321,17 +333,11 @@ export const useLiveStore = create<S>((set, get) => {
         }
         return {
           orderUpdateQueue: next,
-          terminalTombstones: nextTombstones,
           orderUpdateSawFill: s.orderUpdateSawFill || evictedFill || replacedFill,
           orderUpdateSeq: s.orderUpdateSeq + 1,
         };
       }),
-    getTerminalTombstoneAt: (key) => {
-      const ts = get().terminalTombstones[key];
-      if (ts === undefined) return undefined;
-      if (Date.now() - ts > TERMINAL_TOMBSTONE_TTL_MS) return undefined;
-      return ts;
-    },
+    getTerminalTombstoneAt: (key) => getActiveTombstoneTs(key, Date.now()),
     drainOrderUpdates: () => {
       let drained: OrderInfo[] = [];
       set((s) => {

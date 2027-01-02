@@ -63,10 +63,8 @@ export function useStrategies() {
     const onVis = () => {
       if (typeof document !== "undefined" && !document.hidden) tick();
     };
-    const t = setInterval(tick, 10_000);
     document.addEventListener("visibilitychange", onVis);
     return () => {
-      clearInterval(t);
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [storeRefresh]);

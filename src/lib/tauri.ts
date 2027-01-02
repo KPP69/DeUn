@@ -1,10 +1,10 @@
+export type BookSlotDirEntry = { slotId: number; adapterId: string; symbol: string };
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppInfo,
   AccountView,
   CredentialMap,
-  OrderBook,
   AccountLive,
   LogEntry,
   RuntimeSnapshot,
@@ -190,10 +190,12 @@ export const api = {
   connectAccount: (id: string) => invoke<AccountLive>("connect_account", { id }),
   disconnectAccount: (id: string) => invoke<void>("disconnect_account", { id }),
   listAccountLive: () => invoke<AccountLive[]>("list_account_live"),
+  drainBooksBin: () => invoke<ArrayBuffer>("drain_books_bin"),
+  getBookSlotDirectory: () => invoke<BookSlotDirEntry[]>("get_book_slot_directory"),
 };
 
-export function onBooks(cb: (books: OrderBook[]) => void): Promise<UnlistenFn> {
-  return listen<OrderBook[]>("market://books", (e) => cb(e.payload));
+export function onBookWake(cb: () => void): Promise<UnlistenFn> {
+  return listen("book://wake", () => cb());
 }
 export function onCatalogUpdated(cb: () => void): Promise<UnlistenFn> {
   return listen("catalog://updated", () => cb());

@@ -445,11 +445,11 @@ describe("Round-12 frontend audit regressions", () => {
   });
 
   it("FE-AUDIT-3: terminal tombstone uses local wall clock instead of future-skewed exchange updatedAt", async () => {
-    const { useLiveStore } = await import("../store/useLiveStore");
+    const { useLiveStore, clearTerminalTombstones } = await import("../store/useLiveStore");
     const cloid = "fe-audit-3-skew-test";
     const now = Date.now();
     const futureSkewed = now + 3_600_000; // +1h exchange clock skew
-    useLiveStore.setState({ orderUpdateQueue: [], terminalTombstones: {} });
+    clearTerminalTombstones(); useLiveStore.setState({ orderUpdateQueue: [] });
     useLiveStore.getState().pushOrderUpdate({
       ...mkOrder(202, "filled"),
       clientOrderId: cloid,
@@ -461,7 +461,7 @@ describe("Round-12 frontend audit regressions", () => {
       createdAt: now - 1000,
       updatedAt: futureSkewed,
     });
-    const tombTs = useLiveStore.getState().terminalTombstones[`acc-skew:${cloid}`];
+    const tombTs = useLiveStore.getState().getTerminalTombstoneAt(`acc-skew:${cloid}`)!;
     expect(typeof tombTs).toBe("number");
     // Tombstone must be anchored to local wall clock (~now), NOT futureSkewed (+1h).
     expect(Math.abs(tombTs - now)).toBeLessThan(5_000);
