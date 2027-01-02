@@ -1573,7 +1573,13 @@ fn regression_post_436a895_manual_spread_zero_leverage_and_lease_release_and_tps
         "place_position_tpsl_pair must guard adapter pointer & insert under strategy_cfg_lock"
     );
 
-    let rot_src = include_str!("../src/strategy/rotation/exec.rs");
+    let rot_src = concat!(
+        include_str!("../src/strategy/rotation/exec/mod.rs"),
+        include_str!("../src/strategy/rotation/exec/open.rs"),
+        include_str!("../src/strategy/rotation/exec/holding.rs"),
+        include_str!("../src/strategy/rotation/exec/close.rs"),
+        include_str!("../src/strategy/rotation/exec/protect_sync.rs"),
+    );
     assert!(
         rot_src.contains("sz.is_finite() && sz > 0.0"),
         "BBO-only executable close PnL must reject non-positive/NaN top-of-book size while allowing placeholder BBO qty"
@@ -1715,7 +1721,13 @@ fn round12_audit_remediation_invariants_hold() {
         "R1-ROT-1: reduce_only resolve_asymmetric_fill must preserve filled_a/filled_b and averages"
     );
 
-    let rot_exec_src = include_str!("../src/strategy/rotation/exec.rs");
+    let rot_exec_src = concat!(
+        include_str!("../src/strategy/rotation/exec/mod.rs"),
+        include_str!("../src/strategy/rotation/exec/open.rs"),
+        include_str!("../src/strategy/rotation/exec/holding.rs"),
+        include_str!("../src/strategy/rotation/exec/close.rs"),
+        include_str!("../src/strategy/rotation/exec/protect_sync.rs"),
+    );
     assert!(
         rot_exec_src.contains("leg_account_id: (!rb.leg_account_id.is_empty()).then_some(rb.leg_account_id.as_str()),"),
         "R1-ROT-4: maybe_record_orphan_rollback must forward leg_account_id"

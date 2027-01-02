@@ -1549,8 +1549,7 @@ fn static_structural_root_cause_invariants_gate() {
 
     // 3) `strategy/rotation/exec.rs` must never reintroduce `funding_notional_override`
     //    and must record partial tranches through `record_closed_tranche_with_funding`.
-    let rot_raw = fs::read_to_string(src_dir.join("strategy/rotation/exec.rs"))
-        .expect("read strategy/rotation/exec.rs");
+    let rot_raw = read_rotation_exec_sources(&src_dir);
     let rot_prod = strip_comments(&strip_test_code(&rot_raw));
     assert!(
         !rot_prod.contains("funding_notional_override"),
@@ -1849,13 +1848,9 @@ fn master_enabled_check_must_fail_closed() {
 /// Gate 16: `strategy/rotation/exec.rs` production code must not call O(N) `.live_states()` or `orders.list()`.
 #[test]
 fn rotation_exec_no_full_clone_hot_queries() {
-    use std::fs;
     use std::path::Path;
 
-    let raw = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
-    )
-    .expect("read strategy/rotation/exec.rs");
+    let raw = read_rotation_exec_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
     let prod = strip_test_code(&raw);
     for (idx, line) in prod.lines().enumerate() {
         let t = line.trim_start();
@@ -1913,13 +1908,9 @@ fn delete_strategy_pair_uses_shared_cleanup_and_propagates_errors() {
 /// Gate 18: `rotation/exec.rs::run_close` must check live health and reconcile real funding payments.
 #[test]
 fn run_close_checks_live_health_and_reconciles_funding() {
-    use std::fs;
     use std::path::Path;
 
-    let raw = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
-    )
-    .expect("read strategy/rotation/exec.rs");
+    let raw = read_rotation_exec_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
     let prod = strip_test_code(&raw);
     assert!(
         prod.contains("fn observe_legs_with_health("),
@@ -1973,13 +1964,9 @@ fn commands_rotation_analysis_passes_streams_and_pin() {
 /// Gate 20: `select_idle_candidates_for_timing` must compare pure 50/50 utility, never tiered `rank_score`.
 #[test]
 fn idle_timing_pool_never_scales_tiered_rank_score() {
-    use std::fs;
     use std::path::Path;
 
-    let raw = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
-    )
-    .expect("read strategy/rotation/exec.rs");
+    let raw = read_rotation_exec_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
     let prod = strip_test_code(&raw);
     let start = prod
         .find("fn select_idle_candidates_for_timing")
@@ -2850,8 +2837,7 @@ fn gate_30_ws_rpc_requires_ws_healthy_and_detach_on_degraded() {
 #[test]
 fn gate_31_voluntary_close_includes_preempt_and_notes_cooldown() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let exec_src = std::fs::read_to_string(manifest_dir.join("src/strategy/rotation/exec.rs"))
-        .expect("rotation/exec.rs");
+    let exec_src = read_rotation_exec_sources(&manifest_dir.join("src"));
     let exec_prod = strip_test_code(&exec_src);
     let voluntary_block = exec_prod
         .split("let is_voluntary_close = matches!(")
@@ -3143,4 +3129,17 @@ fn gate_34_venues_never_call_unscoped_orders_get() {
 {}",
         violations.join("\n")
     );
+}
+
+
+fn read_rotation_exec_sources(src_dir: &std::path::Path) -> String {
+    let dir = src_dir.join("strategy/rotation/exec");
+    let mut combined = String::new();
+    for name in ["mod.rs", "open.rs", "holding.rs", "close.rs", "protect_sync.rs"] {
+        let part = std::fs::read_to_string(dir.join(name))
+            .unwrap_or_else(|e| panic!("read strategy/rotation/exec/{name}: {e}"));
+        combined.push_str(&part);
+        combined.push('\n');
+    }
+    combined
 }
