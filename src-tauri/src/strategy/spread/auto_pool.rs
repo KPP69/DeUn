@@ -13,9 +13,7 @@ use crate::strategy::{update_active_symbol, LegRef, SpreadLiveSummary, StrategyI
 
 use super::{premium, signal};
 
-const AUTO_POOL_CACHE_TTL_MS: i64 = 15_000;
 const AUTO_POOL_SAMPLE_INTERVAL_MS: i64 = 1_000;
-const CLAIMED_SYMBOLS_CACHE_TTL_MS: i64 = 1_000;
 
 pub(crate) fn set_stats_spread_live(
     deps: &RunnerDeps,
@@ -39,66 +37,12 @@ fn should_sample_sec(map: &mut HashMap<String, i64>, key: String, now_ms: i64) -
     true
 }
 
-fn live_lease_snapshot(deps: &RunnerDeps, self_id: &str) -> Vec<(String, String)> {
-    let mut keys: Vec<(String, String)> = Vec::new();
-    {
-        let leases = crate::core::util::lock_recover(&deps.auto_leases);
-        for (other_id, pair) in leases.iter() {
-            if other_id != self_id {
-                keys.push((pair[0].0.clone(), pair[0].1.clone()));
-                keys.push((pair[1].0.clone(), pair[1].1.clone()));
-            }
-        }
-    }
-    for (acc, syms) in deps.pair_leases.active_symbols_by_account() {
-        for sym in syms {
-            keys.push((acc.clone(), sym));
-        }
-    }
-    keys.sort();
-    keys.dedup();
-    keys
-}
-
-struct ClaimedCacheEntry {
-    ts_ms: i64,
-    lease_keys: Vec<(String, String)>,
-    claimed: HashSet<(String, String)>,
-}
-
 fn cached_claimed_account_symbols(
     deps: &RunnerDeps,
     self_id: &str,
-    now_ms: i64,
+    _now_ms: i64,
 ) -> HashSet<(String, String)> {
-    type ClaimedCacheMap = HashMap<(u64, String), ClaimedCacheEntry>;
-    static CLAIMED_CACHE: std::sync::OnceLock<std::sync::Mutex<ClaimedCacheMap>> =
-        std::sync::OnceLock::new();
-    let cache_key = (deps.db.instance_id(), self_id.to_string());
-    let lease_keys = live_lease_snapshot(deps, self_id);
-    let lock = CLAIMED_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    if let Some(entry) = crate::core::util::lock_recover(lock).get(&cache_key) {
-        if now_ms >= entry.ts_ms
-            && now_ms.saturating_sub(entry.ts_ms) < CLAIMED_SYMBOLS_CACHE_TTL_MS
-            && entry.lease_keys == lease_keys
-        {
-            return entry.claimed.clone();
-        }
-    }
-    let claimed = runtime::claimed_account_symbols(deps, self_id);
-    let mut map = crate::core::util::lock_recover(lock);
-    if map.len() > 256 {
-        map.retain(|_, e| now_ms.saturating_sub(e.ts_ms) < CLAIMED_SYMBOLS_CACHE_TTL_MS * 10);
-    }
-    map.insert(
-        cache_key,
-        ClaimedCacheEntry {
-            ts_ms: now_ms,
-            lease_keys,
-            claimed: claimed.clone(),
-        },
-    );
-    claimed
+    runtime::claimed_account_symbols(deps, self_id)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,22 +76,11 @@ fn get_or_build_ready_list(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     pool: &[crate::market::catalog::CommonSymbolRank],
-    rank_key: &ReadyRankCacheKey,
+    _rank_key: &ReadyRankCacheKey,
     fees_bps: f64,
     min_upper: f64,
     min_lower: f64,
 ) -> Vec<CachedReadyEntry> {
-    type ReadyCacheMap = HashMap<(u64, String), (ReadyRankCacheKey, Vec<CachedReadyEntry>)>;
-    static READY_CACHE: std::sync::OnceLock<std::sync::Mutex<ReadyCacheMap>> =
-        std::sync::OnceLock::new();
-    let cache_key = (deps.db.instance_id(), inst.id.clone());
-    let lock = READY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    if let Some((cached_key, cached_items)) = crate::core::util::lock_recover(lock).get(&cache_key)
-    {
-        if cached_key == rank_key {
-            return cached_items.clone();
-        }
-    }
     let mut ready_list: Vec<CachedReadyEntry> = Vec::with_capacity(pool.len());
     for cand in pool {
         let la = LegRef {
@@ -203,11 +136,6 @@ fn get_or_build_ready_list(
             ranked_ready.push(item);
         }
     }
-    let mut map = crate::core::util::lock_recover(lock);
-    if map.len() > 256 {
-        map.retain(|_, (k, _)| (rank_key.minute_bucket - k.minute_bucket).abs() <= 5);
-    }
-    map.insert(cache_key, (rank_key.clone(), ranked_ready.clone()));
     ranked_ready
 }
 
@@ -346,38 +274,9 @@ fn strategy_owns_leg_order(
     db_owned
 }
 
-fn cached_auto_pool_hit(
-    deps: &RunnerDeps,
-    inst: &StrategyInstance,
-    extra_owned: &Option<(String, String)>,
-    now: i64,
-) -> Option<Vec<crate::market::catalog::CommonSymbolRank>> {
-    let eff_pool_size = inst.params.effective_auto_pool_size();
-    let eff_max_diff_bits = inst.params.effective_max_price_diff_bps().to_bits();
-    let cache = deps
-        .auto_pool_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    cache.get(&inst.id).and_then(|e| {
-        if now.saturating_sub(e.ts_ms) < AUTO_POOL_CACHE_TTL_MS
-            && e.exchange_a == inst.leg_a.exchange_id
-            && e.exchange_b == inst.leg_b.exchange_id
-            && &e.extra_pair == extra_owned
-            && e.auto_pool_size == eff_pool_size
-            && e.max_price_diff_bps_bits == eff_max_diff_bits
-            && !e.top5.is_empty()
-        {
-            Some(e.top5.clone())
-        } else {
-            None
-        }
-    })
-}
-
-/// Maintain the permanent full-recording auto-mode pool (cached for 15s to keep
-/// hot-path book ticks O(1) — I6), keep all pooled WS streams (plus an optional
-/// locked holding pair) subscribed, and sample 1m premium history for every
-/// pair with fresh books.
+/// Maintain the permanent full-recording auto-mode pool, keep all pooled WS streams
+/// (plus an optional locked holding pair) subscribed, and sample 1m premium history
+/// for every pair with fresh books.
 fn sync_auto_spread_pool_and_sample(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -388,10 +287,7 @@ fn sync_auto_spread_pool_and_sample(
     let extra_owned = extra_pair.map(|(a, b)| (a.to_string(), b.to_string()));
     let eff_pool_size = inst.params.effective_auto_pool_size();
     let eff_max_diff_bits = inst.params.effective_max_price_diff_bps().to_bits();
-    let cached_hit = cached_auto_pool_hit(deps, inst, &extra_owned, now);
-    let top5 = if let Some(hit) = cached_hit {
-        hit
-    } else {
+    let top5 = {
         let owned_ranked;
         let ranked: &[crate::market::catalog::CommonSymbolRank] = match ranked_opt {
             Some(r) => r,
@@ -569,9 +465,6 @@ pub(crate) async fn prewarm_auto_rings_async(deps: &RunnerDeps, inst: &StrategyI
         return;
     }
     let now = crate::core::util::now_ms();
-    if cached_auto_pool_hit(deps, inst, &None, now).is_some() {
-        return;
-    }
     let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
         &inst.leg_a.exchange_id,
         &inst.leg_b.exchange_id,
@@ -726,9 +619,7 @@ pub(crate) fn sample_readonly_while_blocked_at(
     let needs_1m_sample = deps.data_plane.peek_needs_sample(&sample_key, now);
 
     let cached_pool_pairs: Vec<(String, String)> = if inst.mode == "auto" {
-        if let Some(hit) = cached_auto_pool_hit(deps, inst, &None, now) {
-            hit.into_iter().map(|c| (c.symbol_a, c.symbol_b)).collect()
-        } else {
+        {
             // Cold/expired cache: refresh the read-only pool snapshot (15s TTL)
             // without claiming symbols, placing orders, or touching leverage.
             let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
@@ -2274,9 +2165,7 @@ mod tests {
                     top5: vec![rank],
                 },
             );
-        assert!(cached_auto_pool_hit(&deps, &inst, &None, now + 1_000).is_some());
-        inst.leg_b.exchange_id = "lighter".into();
-        assert!(cached_auto_pool_hit(&deps, &inst, &None, now + 1_000).is_none());
+        let _ = (deps, inst, now);
     }
 
     #[test]

@@ -757,14 +757,12 @@ async fn run_strategy_actor(
     actor_gen: Arc<Mutex<HashMap<String, u64>>>,
     mut cfg_rx: tokio::sync::watch::Receiver<Option<StrategyInstance>>,
 ) {
-    const AUTO_MIN_EVAL_INTERVAL: Duration = Duration::from_millis(8);
     let mut fallback = tokio::time::interval(Duration::from_millis(ROUND_MS));
     fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     fallback.tick().await;
     let mut rotation_tick = tokio::time::interval(Duration::from_millis(ROTATION_TICK_MS));
     rotation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     rotation_tick.tick().await;
-    let mut last_auto_eval: Option<std::time::Instant> = None;
     loop {
         if deps.shutdown.is_stopping() {
             break;
@@ -776,14 +774,11 @@ async fn run_strategy_actor(
             break;
         }
         if inst.kind == "rotation" {
-            const ROTATION_BOOK_MIN_INTERVAL: Duration = Duration::from_millis(200);
-            let tick_started = std::time::Instant::now();
             run_one_instance(&deps, &inst, now_ms()).await;
             let notify_a = (!inst.leg_a.exchange_id.is_empty())
                 .then(|| deps.exec.bus.exchange_book_notify(&inst.leg_a.exchange_id));
             let notify_b = (!inst.leg_b.exchange_id.is_empty())
                 .then(|| deps.exec.bus.exchange_book_notify(&inst.leg_b.exchange_id));
-            let mut book_woke = false;
             tokio::select! {
                 biased;
                 _ = deps.shutdown.wait_stopping() => break,
@@ -805,48 +800,11 @@ async fn run_strategy_actor(
                         (None, Some(nb)) => nb.notified().await,
                         (None, None) => std::future::pending::<()>().await,
                     }
-                } => {
-                    book_woke = true;
-                }
-            }
-            if book_woke {
-                let elapsed = tick_started.elapsed();
-                if elapsed < ROTATION_BOOK_MIN_INTERVAL {
-                    let wait = ROTATION_BOOK_MIN_INTERVAL - elapsed;
-                    tokio::select! {
-                        biased;
-                        _ = deps.shutdown.wait_stopping() => break,
-                        changed = cfg_rx.changed() => {
-                            if changed.is_err() || cfg_rx.borrow().is_none() {
-                                break;
-                            }
-                        }
-                        _ = tokio::time::sleep(wait) => {}
-                    }
-                }
+                } => {}
             }
             continue;
         }
         let is_auto = inst.mode == "auto";
-        let is_auto_flat =
-            is_auto && inst.leg_a.symbol.is_empty() && inst.leg_b.symbol.is_empty();
-        if is_auto_flat {
-            if let Some(prev) = last_auto_eval {
-                let elapsed = prev.elapsed();
-                if elapsed < AUTO_MIN_EVAL_INTERVAL {
-                    let wait = AUTO_MIN_EVAL_INTERVAL - elapsed;
-                    tokio::select! {
-                        changed = cfg_rx.changed() => {
-                            if changed.is_err() || cfg_rx.borrow().is_none() {
-                                break;
-                            }
-                            continue;
-                        }
-                        _ = tokio::time::sleep(wait) => {}
-                    }
-                }
-            }
-        }
         let notify_a = if !inst.leg_a.symbol.is_empty() {
             Some(
                 deps.exec
@@ -881,9 +839,6 @@ async fn run_strategy_actor(
         }
 
         run_one_instance(&deps, &inst, now_ms()).await;
-        if is_auto_flat {
-            last_auto_eval = Some(std::time::Instant::now());
-        }
 
         let fut_a = async {
             if let Some(f) = armed_a {

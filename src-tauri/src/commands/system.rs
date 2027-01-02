@@ -335,7 +335,7 @@ pub fn spawn_bus_forwarder(
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let mut rx = state.bus.subscribe();
-        let mut book_rx = state.bus.subscribe_books();
+        let ui_wake = state.bus.ui_wake_notify();
         // Announce the console pipeline itself, after subscribing: if
         // this line shows up in the drawer, the whole log path works.
         // (A log published before subscribe would be lost.)
@@ -353,10 +353,7 @@ pub fn spawn_bus_forwarder(
         // 30ms monotonically by `(account_id, client_order_id)`, and pace
         // burst `info`/`debug` `app://log` events every 50ms while keeping
         // `error`/`warn`, AccountLive, and CatalogUpdated immediate.
-        let mut dirty_books: std::collections::HashMap<
-            (Arc<str>, Arc<str>),
-            Arc<crate::core::types::OrderBook>,
-        > = std::collections::HashMap::new();
+        let mut books_dirty = false;
         let mut dirty_orders: std::collections::HashMap<
             (String, String),
             crate::core::types::OrderInfo,
@@ -371,20 +368,13 @@ pub fn spawn_bus_forwarder(
         log_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = flush_tick.tick(), if !dirty_books.is_empty() => {
-                    let drained: Vec<Arc<crate::core::types::OrderBook>> =
-                        dirty_books.drain().map(|(_, book)| book).collect();
-                    if !drained.is_empty() {
-                        let batch: Vec<crate::core::types::OrderBook> = drained
-                            .into_iter()
-                            .map(|b| crate::core::types::OrderBook {
-                                adapter_id: b.adapter_id.clone(),
-                                symbol: b.symbol.clone(),
-                                bids: b.bids.iter().take(1).cloned().collect(),
-                                asks: b.asks.iter().take(1).cloned().collect(),
-                                ts: b.ts,
-                            })
-                            .collect();
+                _ = ui_wake.notified(), if !books_dirty => {
+                    books_dirty = true;
+                }
+                _ = flush_tick.tick(), if books_dirty => {
+                    books_dirty = false;
+                    let batch = state.bus.drain_ui_dirty_books();
+                    if !batch.is_empty() {
                         if let Err(e) = handle.emit("market://books", &batch) {
                             tracing::debug!("[bus] emit market://books failed: {e}");
                         }
@@ -395,29 +385,6 @@ pub fn spawn_bus_forwarder(
                 }
                 _ = log_flush_tick.tick(), if log_pacer.has_pending() => {
                     emit_log_batch(&handle, log_pacer.drain_tick(LOG_MAX_EMIT_PER_TICK));
-                }
-                book = book_rx.recv() => {
-                    match book {
-                        Ok(b) => {
-                            let slot = state.bus.get_or_register_slot(&b.adapter_id, &b.symbol);
-                            dirty_books.insert((Arc::clone(&slot.adapter_id), Arc::clone(&slot.symbol)), b);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!(
-                                "[bus] book forwarder lagged, skipped {n} book updates; re-hydrating snapshot"
-                            );
-                            for b in state.bus.snapshot_books_arc() {
-                                let slot = state.bus.get_or_register_slot(&b.adapter_id, &b.symbol);
-                                dirty_books.insert((Arc::clone(&slot.adapter_id), Arc::clone(&slot.symbol)), b);
-                            }
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            flush_dirty_orders(&handle, &mut dirty_orders);
-                            emit_log_batch(&handle, log_pacer.flush_all());
-                            break;
-                        }
-                    }
                 }
                 recv = rx.recv() => match recv {
                     Ok(ev) => match ev {

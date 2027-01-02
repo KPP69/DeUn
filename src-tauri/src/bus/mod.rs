@@ -1,5 +1,10 @@
-use arc_swap::ArcSwapOption;
-use crate::core::types::{AccountLive, OrderBook, OrderInfo};
+pub mod bbo_table;
+pub mod dirty_bitmap;
+
+use arc_swap::{ArcSwap, ArcSwapOption};
+use bbo_table::BboTable;
+use dirty_bitmap::DirtyBitmap;
+use crate::core::types::{AccountLive, OrderBook, OrderInfo, PriceLevel};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -35,25 +40,31 @@ pub struct LogEntry {
 /// Pre-registered per-`(adapter_id, symbol)` orderbook slot enabling
 /// zero-global-lock hot-path publishing and O(1) reads.
 pub struct BookSlot {
+    pub slot_id: Option<u32>,
     pub adapter_id: Arc<str>,
     pub symbol: Arc<str>,
     book: ArcSwapOption<OrderBook>,
     write_gate: Mutex<()>,
     pub last_update_ms: AtomicI64,
     pub wanted: AtomicBool,
-    pub notify: Notify,
+    pub notify: Arc<Notify>,
 }
 
 impl BookSlot {
     pub fn new(adapter_id: &str, symbol: &str) -> Self {
+        Self::with_slot_id(adapter_id, symbol, None)
+    }
+
+    pub fn with_slot_id(adapter_id: &str, symbol: &str, slot_id: Option<u32>) -> Self {
         Self {
+            slot_id,
             adapter_id: Arc::from(adapter_id),
             symbol: Arc::from(symbol),
             book: ArcSwapOption::empty(),
             write_gate: Mutex::new(()),
             last_update_ms: AtomicI64::new(0),
             wanted: AtomicBool::new(false),
-            notify: Notify::new(),
+            notify: Arc::new(Notify::new()),
         }
     }
 
@@ -98,24 +109,22 @@ impl BookSlot {
     }
 }
 
-type NotifyMap = HashMap<String, HashMap<String, Arc<Notify>>>;
 type BookSlotMap = HashMap<(String, String), Arc<BookSlot>>;
+type ExchangeDirtyMap = HashMap<String, Arc<ArcSwap<DirtyBitmap>>>;
 
-/// Dual-channel EventBus (v4.0):
+/// L1d BboTable + SeqCst DirtyBitmap EventBus (v4.1 PR-4):
 /// - Control events (`OrderUpdate`, `AccountLive`, `Log`, `CatalogUpdated`) flow
-///   on `control_tx` so high-frequency orderbook traffic can never lag or drop
-///   critical order/account updates.
-/// - OrderBook snapshots are stored in pre-registered per-`(adapter_id, symbol)`
-///   `BookSlot` handles for zero-global-lock hot-path publishing, broadcast on
-///   `book_tx` for UI forwarding, and wake per-key `Notify` handles in `<1ms`
-///   for event-driven strategy actors.
+///   on `control_tx`.
+/// - OrderBook hot path writes into 64B zero-unsafe `BboTable` slots + cold `DepthTable`,
+///   sets `ui_dirty_bitmap` + `ui_wake_armed`, and wakes per-slot `BookSlot::notify` and
+///   per-exchange `ArcSwap<DirtyBitmap>` without global `book_notifiers`/`exchange_notifiers`/`book_tx`.
 #[derive(Clone)]
 pub struct EventBus {
     control_tx: broadcast::Sender<AppEvent>,
-    book_tx: broadcast::Sender<Arc<OrderBook>>,
+    pub bbo: Arc<BboTable>,
+    dirty: Arc<ArcSwap<DirtyBitmap>>,
+    exchange_dirty: Arc<RwLock<ExchangeDirtyMap>>,
     slots: Arc<RwLock<BookSlotMap>>,
-    book_notifiers: Arc<RwLock<NotifyMap>>,
-    exchange_notifiers: Arc<RwLock<HashMap<String, Arc<Notify>>>>,
     recent_logs: Arc<Mutex<VecDeque<LogEntry>>>,
     /// Cached human-readable account labels (`account_id` -> `名称 · 交易所`) for console logs.
     account_labels: Arc<RwLock<HashMap<String, String>>>,
@@ -125,16 +134,29 @@ impl EventBus {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(16);
         let (control_tx, _) = broadcast::channel(cap);
-        let (book_tx, _) = broadcast::channel(cap);
         Self {
             control_tx,
-            book_tx,
+            bbo: Arc::new(BboTable::new()),
+            dirty: Arc::new(ArcSwap::from_pointee(DirtyBitmap::new())),
+            exchange_dirty: Default::default(),
             slots: Default::default(),
-            book_notifiers: Default::default(),
-            exchange_notifiers: Default::default(),
             recent_logs: Default::default(),
             account_labels: Default::default(),
         }
+    }
+
+    fn exchange_dirty_bitmap(&self, adapter_id: &str) -> Arc<ArcSwap<DirtyBitmap>> {
+        {
+            let r = crate::core::util::read_recover(&self.exchange_dirty);
+            if let Some(bm) = r.get(adapter_id) {
+                return Arc::clone(bm);
+            }
+        }
+        let mut w = crate::core::util::write_recover(&self.exchange_dirty);
+        Arc::clone(
+            w.entry(adapter_id.to_string())
+                .or_insert_with(|| Arc::new(ArcSwap::from_pointee(DirtyBitmap::new()))),
+        )
     }
 
     /// Look up or register the `Arc<BookSlot>` for `(adapter_id, symbol)`.
@@ -145,22 +167,33 @@ impl EventBus {
                 return Arc::clone(slot);
             }
         }
+        let slot_id = self.bbo.get_or_register(adapter_id, symbol);
         let mut w = crate::core::util::write_recover(&self.slots);
         let key = (adapter_id.to_string(), symbol.to_string());
         Arc::clone(
             w.entry(key)
-                .or_insert_with(|| Arc::new(BookSlot::new(adapter_id, symbol))),
+                .or_insert_with(|| Arc::new(BookSlot::with_slot_id(adapter_id, symbol, slot_id))),
         )
     }
 
-    /// Hot-path orderbook publish directly into a pre-registered `BookSlot`
+    /// Hot-path orderbook publish directly into a pre-registered `BookSlot` + `BboTable`
     /// without acquiring the global `slots` map lock.
     pub fn publish_slot(&self, slot: &BookSlot, arc_book: Arc<OrderBook>) {
-        slot.store(Arc::clone(&arc_book));
-        self.notify_and_broadcast_slot(slot, arc_book);
+        let has_both = !arc_book.bids.is_empty() && !arc_book.asks.is_empty();
+        if let Some(slot_id) = slot.slot_id {
+            self.bbo.write_book(
+                slot_id,
+                slot.adapter_id.as_ref(),
+                &arc_book,
+                has_both,
+                slot.wanted.load(Ordering::Acquire),
+            );
+        }
+        slot.store(arc_book);
+        self.mark_slot_dirty(slot);
     }
 
-    /// Atomic wanted-checked hot-path orderbook publish into a `BookSlot`.
+    /// Atomic wanted-checked hot-path orderbook publish into a `BookSlot` + `BboTable`.
     /// Returns `Some(was_unprimed)` if stored, or `None` if the slot is no longer wanted.
     pub fn publish_slot_if_wanted(
         &self,
@@ -169,27 +202,29 @@ impl EventBus {
         has_both_sides: bool,
     ) -> Option<bool> {
         let was_unprimed = slot.store_if_wanted(Arc::clone(&arc_book), has_both_sides)?;
-        self.notify_and_broadcast_slot(slot, arc_book);
+        if let Some(slot_id) = slot.slot_id {
+            self.bbo.write_book(
+                slot_id,
+                slot.adapter_id.as_ref(),
+                &arc_book,
+                has_both_sides,
+                true,
+            );
+        }
+        self.mark_slot_dirty(slot);
         Some(was_unprimed)
     }
 
-    fn notify_and_broadcast_slot(&self, slot: &BookSlot, arc_book: Arc<OrderBook>) {
-        {
-            let n = crate::core::util::read_recover(&self.book_notifiers);
-            if let Some(notify) = n
-                .get(slot.adapter_id.as_ref())
-                .and_then(|s| s.get(slot.symbol.as_ref()))
-            {
-                notify.notify_waiters();
-            }
+    fn mark_slot_dirty(&self, slot: &BookSlot) {
+        let sid = slot.slot_id.unwrap_or(0);
+        self.dirty.load().mark_dirty(sid);
+        let ex_bm = {
+            let r = crate::core::util::read_recover(&self.exchange_dirty);
+            r.get(slot.adapter_id.as_ref()).cloned()
+        };
+        if let Some(bm) = ex_bm {
+            bm.load().mark_dirty(sid);
         }
-        {
-            let en = crate::core::util::read_recover(&self.exchange_notifiers);
-            if let Some(notify) = en.get(slot.adapter_id.as_ref()) {
-                notify.notify_waiters();
-            }
-        }
-        let _ = self.book_tx.send(arc_book);
     }
 
     pub fn publish(&self, e: AppEvent) {
@@ -206,41 +241,49 @@ impl EventBus {
         self.control_tx.subscribe()
     }
 
-    /// Subscribe to orderbook frames (separate channel so book floods never lag control events).
-    pub fn subscribe_books(&self) -> broadcast::Receiver<Arc<OrderBook>> {
-        self.book_tx.subscribe()
+    /// Wakeup handle signaled whenever any `BboTable` slot becomes dirty for UI drain.
+    pub fn ui_wake_notify(&self) -> Arc<Notify> {
+        self.bbo.ui_wake_notify()
     }
 
-    /// Per-`(adapter_id, symbol)` wakeup notifier for event-driven strategy actors (`<1ms`).
+    /// Drain dirty BBO slots as 1-level `OrderBook` summaries (zero `book_tx` broadcast).
+    pub fn drain_ui_dirty_books(&self) -> Vec<OrderBook> {
+        let snaps = self.bbo.drain_ui_dirty_snapshots();
+        let mut out = Vec::with_capacity(snaps.len());
+        for snap in snaps {
+            let Some(meta) = self.bbo.slot_meta(snap.slot_id) else {
+                continue;
+            };
+            let bids = if snap.bid_px > 0.0 && snap.bid_qty > 0.0 {
+                vec![PriceLevel(snap.bid_px, snap.bid_qty)]
+            } else {
+                Vec::new()
+            };
+            let asks = if snap.ask_px > 0.0 && snap.ask_qty > 0.0 {
+                vec![PriceLevel(snap.ask_px, snap.ask_qty)]
+            } else {
+                Vec::new()
+            };
+            out.push(OrderBook {
+                adapter_id: meta.adapter_id.to_string(),
+                symbol: meta.symbol.to_string(),
+                bids,
+                asks,
+                ts: snap.ts_ms,
+            });
+        }
+        out
+    }
+
+    /// Per-`(adapter_id, symbol)` wakeup notifier directly from `BookSlot::notify` (`<1ms`).
     pub fn book_notify(&self, adapter_id: &str, symbol: &str) -> Arc<Notify> {
-        {
-            let r = crate::core::util::read_recover(&self.book_notifiers);
-            if let Some(n) = r.get(adapter_id).and_then(|s| s.get(symbol)) {
-                return Arc::clone(n);
-            }
-        }
-        let mut w = crate::core::util::write_recover(&self.book_notifiers);
-        Arc::clone(
-            w.entry(adapter_id.to_string())
-                .or_default()
-                .entry(symbol.to_string())
-                .or_insert_with(|| Arc::new(Notify::new())),
-        )
+        let slot = self.get_or_register_slot(adapter_id, symbol);
+        Arc::clone(&slot.notify)
     }
 
-    /// Per-exchange wakeup notifier for Auto-mode flat strategy actors (`<1ms`).
+    /// Per-exchange wakeup notifier backed by `ArcSwap<DirtyBitmap>` (`<1ms`).
     pub fn exchange_book_notify(&self, adapter_id: &str) -> Arc<Notify> {
-        {
-            let r = crate::core::util::read_recover(&self.exchange_notifiers);
-            if let Some(n) = r.get(adapter_id) {
-                return Arc::clone(n);
-            }
-        }
-        let mut w = crate::core::util::write_recover(&self.exchange_notifiers);
-        Arc::clone(
-            w.entry(adapter_id.to_string())
-                .or_insert_with(|| Arc::new(Notify::new())),
-        )
+        self.exchange_dirty_bitmap(adapter_id).load().notify_handle()
     }
 
     /// Zero-allocation O(1) lookup of the latest cached book for `(adapter_id, symbol)`.
@@ -263,28 +306,15 @@ impl EventBus {
     /// C9: Remove one cached orderbook (used on unsubscribe or nonce-gap
     /// resubscribe so stale/corrupted books are never served to execution).
     pub fn remove_book(&self, adapter_id: &str, symbol: &str) {
-        {
-            let mut s = crate::core::util::write_recover(&self.slots);
-            let key = (adapter_id.to_string(), symbol.to_string());
-            if let Some(slot) = s.get(&key) {
-                slot.clear();
-                if Arc::strong_count(slot) == 1 {
-                    s.remove(&key);
-                }
+        let mut s = crate::core::util::write_recover(&self.slots);
+        let key = (adapter_id.to_string(), symbol.to_string());
+        if let Some(slot) = s.get(&key) {
+            slot.clear();
+            if let Some(sid) = slot.slot_id {
+                self.bbo.clear_slot(sid, adapter_id, slot.wanted.load(Ordering::Acquire));
             }
-        }
-        {
-            let mut n_map = crate::core::util::write_recover(&self.book_notifiers);
-            if let Some(by_sym) = n_map.get_mut(adapter_id) {
-                if by_sym
-                    .get(symbol)
-                    .is_some_and(|n| Arc::strong_count(n) == 1)
-                {
-                    by_sym.remove(symbol);
-                }
-                if by_sym.is_empty() {
-                    n_map.remove(adapter_id);
-                }
+            if Arc::strong_count(slot) == 1 {
+                s.remove(&key);
             }
         }
     }
@@ -292,26 +322,18 @@ impl EventBus {
     /// C9: Clear every cached orderbook for an exchange (used on public WS
     /// disconnect so strategies and `place_order` cannot trade on a dead book).
     pub fn clear_exchange_books(&self, adapter_id: &str) {
-        {
-            let mut s = crate::core::util::write_recover(&self.slots);
-            s.retain(|(ex, _), slot| {
-                if ex == adapter_id {
-                    slot.clear();
-                    Arc::strong_count(slot) > 1
-                } else {
-                    true
+        let mut s = crate::core::util::write_recover(&self.slots);
+        s.retain(|(ex, _), slot| {
+            if ex == adapter_id {
+                slot.clear();
+                if let Some(sid) = slot.slot_id {
+                    self.bbo.clear_slot(sid, adapter_id, slot.wanted.load(Ordering::Acquire));
                 }
-            });
-        }
-        {
-            let mut n_map = crate::core::util::write_recover(&self.book_notifiers);
-            if let Some(by_sym) = n_map.get_mut(adapter_id) {
-                by_sym.retain(|_, n| Arc::strong_count(n) > 1);
-                if by_sym.is_empty() {
-                    n_map.remove(adapter_id);
-                }
+                Arc::strong_count(slot) > 1
+            } else {
+                true
             }
-        }
+        });
     }
 
     /// Register a human-readable console label (`名称 · 交易所`) for `account_id`.
