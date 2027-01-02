@@ -63,6 +63,7 @@ pub async fn run_tick(
         runtime::set_status_note(deps, &base.id, Some(note));
         return;
     }
+    runtime::clear_preempt_probes(deps, &base.id);
 
     let Some(resolved) = auto_pool::resolve_auto_with_master(deps, base, now, master_on) else {
         return;

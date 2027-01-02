@@ -605,10 +605,117 @@ pub(crate) async fn prewarm_auto_rings_async(deps: &RunnerDeps, inst: &StrategyI
 /// Works for BOTH pinned manual legs AND flat auto mode (where `leg_a.symbol`
 /// and `leg_b.symbol` are empty) by reading the active auto-pool cache (15s TTL).
 /// Never claims symbols, never places orders, and never performs leverage writes.
+/// Cold-path read-only preempt probe state for one `(strategy_id, pair_key)`.
+/// Uses monotonic `Instant` to reject stale gaps while allowing `persist_sec` to
+/// accumulate across consecutive book ticks without polluting `deps.states`.
+#[derive(Clone, Debug)]
+pub struct PreemptProbeState {
+    pub spread: signal::SpreadState,
+    pub last_seen: std::time::Instant,
+    pub sample_count: u32,
+}
+
+/// Minimum consecutive in-gap samples required before publishing a read-only preempt bid.
+pub(crate) const PREEMPT_PROBE_MIN_SAMPLES: u32 = 3;
+
+/// Maximum monotonic gap (ms) allowed between consecutive preempt probe ticks:
+/// `((persist_ms * 0.25).min(STALE_MS / 2)).clamp(100, 1500)`.
+pub(crate) fn preempt_probe_max_gap_ms(persist_sec: f64) -> u64 {
+    let persist_ms = if persist_sec.is_finite() && persist_sec > 0.0 {
+        persist_sec * 1000.0
+    } else {
+        0.0
+    };
+    let half_stale = (signal::STALE_MS as f64) * 0.5;
+    (persist_ms * 0.25).min(half_stale).clamp(100.0, 1500.0) as u64
+}
+
+/// Advance a single pair's `PreemptProbeState` on one tick.
+/// Returns `Some(detail)` ONLY when the signal fires AND `sample_count >= PREEMPT_PROBE_MIN_SAMPLES`.
+pub(crate) fn step_preempt_probe(
+    probe: &mut Option<PreemptProbeState>,
+    leg_a: signal::LegMarket<'_>,
+    leg_b: signal::LegMarket<'_>,
+    params: &crate::strategy::SpreadParams,
+    now_ms: i64,
+    mono_now: std::time::Instant,
+    caps: signal::VenuePairCaps,
+) -> Option<signal::EvaluateDetail> {
+    let max_gap_ms = preempt_probe_max_gap_ms(params.persist_sec);
+    let state = match probe {
+        Some(existing) => {
+            let gap_ms = mono_now.saturating_duration_since(existing.last_seen).as_millis();
+            if gap_ms > u128::from(max_gap_ms) {
+                existing.spread.clear();
+                existing.sample_count = 0;
+            }
+            existing
+        }
+        None => probe.insert(PreemptProbeState {
+            spread: signal::SpreadState::default(),
+            last_seen: mono_now,
+            sample_count: 0,
+        }),
+    };
+    let prev_spread = state.spread.clone();
+    let detail = signal::evaluate_detailed_with_venue_caps(
+        leg_a,
+        leg_b,
+        params,
+        &mut state.spread,
+        0.0,
+        now_ms,
+        caps,
+    );
+    state.last_seen = mono_now;
+    match detail {
+        Some(d) => {
+            state.sample_count = state.sample_count.saturating_add(1);
+            // Keep armed state alive while blocked so subsequent ticks continue
+            // passing `persist_sec` without resetting the sibling's 12s dominance timer.
+            if params.persist_sec > 0.0
+                && prev_spread.armed_at_ms.is_some()
+                && prev_spread.armed_side.is_some()
+            {
+                state.spread = prev_spread;
+            }
+            if state.sample_count >= PREEMPT_PROBE_MIN_SAMPLES {
+                Some(d)
+            } else {
+                None
+            }
+        }
+        None => {
+            if state.spread.armed_at_ms.is_some() {
+                if state.spread.armed_side != prev_spread.armed_side
+                    || prev_spread.armed_at_ms.is_none()
+                {
+                    state.sample_count = 1;
+                } else {
+                    state.sample_count = state.sample_count.saturating_add(1);
+                }
+            } else {
+                state.sample_count = 0;
+            }
+            None
+        }
+    }
+}
+
 pub(super) fn sample_readonly_while_blocked(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     now: i64,
+    master_on: bool,
+) {
+    sample_readonly_while_blocked_at(deps, inst, now, std::time::Instant::now(), master_on);
+}
+
+pub(crate) fn sample_readonly_while_blocked_at(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    now: i64,
+    mono_now: std::time::Instant,
     master_on: bool,
 ) {
     let sample_key = format!(
@@ -616,9 +723,7 @@ pub(super) fn sample_readonly_while_blocked(
         std::sync::Arc::as_ptr(&deps.db) as usize,
         inst.id
     );
-    if !deps.data_plane.peek_needs_sample(&sample_key, now) {
-        return;
-    }
+    let needs_1m_sample = deps.data_plane.peek_needs_sample(&sample_key, now);
 
     let cached_pool_pairs: Vec<(String, String)> = if inst.mode == "auto" {
         if let Some(hit) = cached_auto_pool_hit(deps, inst, &None, now) {
@@ -701,45 +806,49 @@ pub(super) fn sample_readonly_while_blocked(
     let pairs_to_sample =
         runtime::data_plane::PairDataPlane::resolve_readonly_pairs(inst, &cached_pool_pairs);
     if pairs_to_sample.is_empty() {
+        runtime::clear_preempt_probes(deps, &inst.id);
         return;
     }
 
-    let mut finished_batch = Vec::new();
-    let mut sampled_any = false;
-    {
-        let mut rec = crate::core::util::lock_recover(&deps.recorder);
-        for (sym_a, sym_b) in &pairs_to_sample {
-            let la = LegRef {
-                account_id: inst.leg_a.account_id.clone(),
-                exchange_id: inst.leg_a.exchange_id.clone(),
-                symbol: sym_a.clone(),
-            };
-            let lb = LegRef {
-                account_id: inst.leg_b.account_id.clone(),
-                exchange_id: inst.leg_b.exchange_id.clone(),
-                symbol: sym_b.clone(),
-            };
-            if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
-                if guard::book_is_fresh(&deps.exec, &la, &ba, now)
-                    && guard::book_is_fresh(&deps.exec, &lb, &bb, now)
-                {
-                    sampled_any = true;
-                    let pk = premium::pair_key(&la, &lb);
-                    if let Some(done) = rec.sample_collect_finished(&pk, &ba, &bb, now) {
-                        finished_batch.push(done);
+    if needs_1m_sample {
+        let mut finished_batch = Vec::new();
+        let mut sampled_any = false;
+        {
+            let mut rec = crate::core::util::lock_recover(&deps.recorder);
+            for (sym_a, sym_b) in &pairs_to_sample {
+                let la = LegRef {
+                    account_id: inst.leg_a.account_id.clone(),
+                    exchange_id: inst.leg_a.exchange_id.clone(),
+                    symbol: sym_a.clone(),
+                };
+                let lb = LegRef {
+                    account_id: inst.leg_b.account_id.clone(),
+                    exchange_id: inst.leg_b.exchange_id.clone(),
+                    symbol: sym_b.clone(),
+                };
+                if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
+                    if guard::book_is_fresh(&deps.exec, &la, &ba, now)
+                        && guard::book_is_fresh(&deps.exec, &lb, &bb, now)
+                    {
+                        sampled_any = true;
+                        let pk = premium::pair_key(&la, &lb);
+                        if let Some(done) = rec.sample_collect_finished(&pk, &ba, &bb, now) {
+                            finished_batch.push(done);
+                        }
                     }
                 }
             }
         }
+        if sampled_any {
+            let _ = deps.data_plane.should_sample_sec(&sample_key, now);
+        }
+        flush_finished_minutes(&deps.db, finished_batch);
     }
-    if sampled_any {
-        let _ = deps.data_plane.should_sample_sec(&sample_key, now);
-    }
-    flush_finished_minutes(&deps.db, finished_batch);
 
     // Read-only bid publication so the holding sibling's arbiter_preempt check can see
     // genuine actionable spread opportunities without placing orders or claiming symbols.
     let clear_my_bid = || {
+        runtime::clear_preempt_probes(deps, &inst.id);
         deps.pair_leases.clear_bid(
             &inst.leg_a.account_id,
             &inst.leg_b.account_id,
@@ -770,6 +879,26 @@ pub(super) fn sample_readonly_while_blocked(
     let min_lower = inst.params.effective_auto_min_lower_bps();
     let max_diff_bps = inst.params.effective_max_price_diff_bps();
     let margin_per_leg = inst.params.margin_per_leg_usd.max(1.0);
+    let mut active_pks: HashSet<String> = HashSet::with_capacity(pairs_to_sample.len());
+    for (sym_a, sym_b) in &pairs_to_sample {
+        let la = LegRef {
+            account_id: inst.leg_a.account_id.clone(),
+            exchange_id: inst.leg_a.exchange_id.clone(),
+            symbol: sym_a.clone(),
+        };
+        let lb = LegRef {
+            account_id: inst.leg_b.account_id.clone(),
+            exchange_id: inst.leg_b.exchange_id.clone(),
+            symbol: sym_b.clone(),
+        };
+        active_pks.insert(premium::pair_key(&la, &lb));
+    }
+    {
+        let mut all_probes = crate::core::util::lock_recover(&deps.preempt_probes);
+        if let Some(inst_probes) = all_probes.get_mut(&inst.id) {
+            inst_probes.retain(|pk, _| active_pks.contains(pk));
+        }
+    }
     let mut best_bid: Option<(String, f64, f64)> = None;
     for (sym_a, sym_b) in &pairs_to_sample {
         let la = LegRef {
@@ -872,18 +1001,17 @@ pub(super) fn sample_readonly_while_blocked(
         if probe_params.leverage_b < 1.0 {
             probe_params.leverage_b = eff_lev;
         }
-        let skey = spread_state_key(&inst.id, &pk);
-        let mut st_probe = {
-            let states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
-            states.get(&skey).cloned().unwrap_or_default()
+        let mut probe_opt = {
+            let all_probes = crate::core::util::lock_recover(&deps.preempt_probes);
+            all_probes.get(&inst.id).and_then(|m| m.get(&pk).cloned())
         };
-        let Some(detail) = signal::evaluate_detailed_with_venue_caps(
+        let detail_opt = step_preempt_probe(
+            &mut probe_opt,
             signal::LegMarket { book: &sa, spec: &spec_a },
             signal::LegMarket { book: &sb, spec: &spec_b },
             &probe_params,
-            &mut st_probe,
-            0.0,
             now,
+            mono_now,
             signal::VenuePairCaps {
                 bbo_only: (
                     signal::is_bbo_only_venue(&la.exchange_id),
@@ -894,7 +1022,17 @@ pub(super) fn sample_readonly_while_blocked(
                     signal::is_fast_cancel_venue(&lb.exchange_id),
                 ),
             },
-        ) else {
+        );
+        {
+            let mut all_probes = crate::core::util::lock_recover(&deps.preempt_probes);
+            let inst_probes = all_probes.entry(inst.id.clone()).or_default();
+            if let Some(updated) = probe_opt {
+                inst_probes.insert(pk.clone(), updated);
+            } else {
+                inst_probes.remove(&pk);
+            }
+        }
+        let Some(detail) = detail_opt else {
             continue;
         };
         let ia = &detail.intents[0];
@@ -2778,5 +2916,228 @@ mod tests {
             strategy_owns_leg_order(&deps, &inst.id, &inst.leg_a.account_id, "NVDA-USD", "NVDA"),
             "active open_rounds entry must immediately confirm ownership"
         );
+    }
+}
+
+#[cfg(test)]
+mod pr1_preempt_probe_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use crate::strategy::guard::{BookSnapshot, MarketSpec};
+    use crate::strategy::SpreadParams;
+
+    fn make_book(bid: f64, ask: f64, ts: i64) -> BookSnapshot {
+        BookSnapshot {
+            bids: vec![(bid, 100.0)],
+            asks: vec![(ask, 100.0)],
+            last_update_ms: ts,
+        }
+    }
+
+    fn make_spec() -> MarketSpec {
+        MarketSpec {
+            step_size: 0.001,
+            tick_size: 0.01,
+            min_notional: Some(5.0),
+        }
+    }
+
+    fn make_params(persist_sec: f64) -> SpreadParams {
+        SpreadParams {
+            midline_bps: 0.0,
+            upper_bps: 10.0,
+            lower_bps: 10.0,
+            fee_bps_a: 1.0,
+            fee_bps_b: 1.0,
+            persist_sec,
+            margin_per_leg_usd: 100.0,
+            leverage_a: 5.0,
+            leverage_b: 5.0,
+            take_fraction: 0.5,
+            ..Default::default()
+        }
+    }
+
+    fn caps() -> signal::VenuePairCaps {
+        signal::VenuePairCaps {
+            bbo_only: (false, false),
+            fast_cancel: (false, false),
+        }
+    }
+
+    #[test]
+    fn pr1_max_gap_clamps_to_100_1500_and_quarter_persist() {
+        assert_eq!(preempt_probe_max_gap_ms(0.0), 100);
+        assert_eq!(preempt_probe_max_gap_ms(-5.0), 100);
+        assert_eq!(preempt_probe_max_gap_ms(f64::NAN), 100);
+        assert_eq!(preempt_probe_max_gap_ms(2.0), 500);
+        assert_eq!(preempt_probe_max_gap_ms(4.0), 1000);
+        assert_eq!(preempt_probe_max_gap_ms(10.0), 1500);
+        assert_eq!(preempt_probe_max_gap_ms(100.0), 1500);
+    }
+
+    #[test]
+    fn pr1_probe_requires_three_samples_and_persists_across_ticks() {
+        let p = make_params(0.6); // persist_ms=600, max_gap=150ms
+        let spec = make_spec();
+        let t0 = Instant::now();
+        let mut probe: Option<PreemptProbeState> = None;
+
+        // Strong sell-A edge: bid_a=100.50 vs ask_b=100.00 (+50 bps > 12 bps)
+        let eval_at = |probe: &mut Option<PreemptProbeState>, dt_ms: u64| {
+            let now_ms = 10_000 + dt_ms as i64;
+            let a = make_book(100.50, 100.55, now_ms);
+            let b = make_book(99.95, 100.00, now_ms);
+            step_preempt_probe(
+                probe,
+                signal::LegMarket { book: &a, spec: &spec },
+                signal::LegMarket { book: &b, spec: &spec },
+                &p,
+                now_ms,
+                t0 + Duration::from_millis(dt_ms),
+                caps(),
+            )
+        };
+
+        assert!(eval_at(&mut probe, 0).is_none());
+        assert_eq!(probe.as_ref().unwrap().sample_count, 1);
+
+        assert!(eval_at(&mut probe, 100).is_none());
+        assert_eq!(probe.as_ref().unwrap().sample_count, 2);
+
+        // Still below 600ms persist window even with >= 3 samples
+        assert!(eval_at(&mut probe, 200).is_none());
+        assert_eq!(probe.as_ref().unwrap().sample_count, 3);
+
+        for dt in [300, 400, 500] {
+            assert!(eval_at(&mut probe, dt).is_none());
+        }
+        // At 600ms, persist satisfied AND sample_count >= 3 -> fires!
+        assert!(eval_at(&mut probe, 600).is_some());
+        // Next tick at 700ms stays armed and continues firing (no 12s dominance reset)
+        assert!(eval_at(&mut probe, 700).is_some());
+    }
+
+    #[test]
+    fn pr1_probe_zero_persist_still_requires_three_consecutive_samples() {
+        let p = make_params(0.0); // max_gap=100ms
+        let spec = make_spec();
+        let t0 = Instant::now();
+        let mut probe: Option<PreemptProbeState> = None;
+
+        for (i, dt) in [0u64, 50, 100].into_iter().enumerate() {
+            let now_ms = 20_000 + dt as i64;
+            let a = make_book(100.50, 100.55, now_ms);
+            let b = make_book(99.95, 100.00, now_ms);
+            let res = step_preempt_probe(
+                &mut probe,
+                signal::LegMarket { book: &a, spec: &spec },
+                signal::LegMarket { book: &b, spec: &spec },
+                &p,
+                now_ms,
+                t0 + Duration::from_millis(dt),
+                caps(),
+            );
+            if i < 2 {
+                assert!(res.is_none(), "sample {} must not fire before 3 samples", i + 1);
+            } else {
+                assert!(res.is_some(), "3rd consecutive sample must fire");
+            }
+        }
+    }
+
+    #[test]
+    fn pr1_probe_resets_when_monotonic_gap_exceeds_max_gap_or_edge_vanishes() {
+        let p = make_params(0.8); // persist_ms=800, max_gap=200ms
+        let spec = make_spec();
+        let t0 = Instant::now();
+        let mut probe: Option<PreemptProbeState> = None;
+
+        let a1 = make_book(100.50, 100.55, 30_000);
+        let b1 = make_book(99.95, 100.00, 30_000);
+        assert!(step_preempt_probe(
+            &mut probe,
+            signal::LegMarket { book: &a1, spec: &spec },
+            signal::LegMarket { book: &b1, spec: &spec },
+            &p,
+            30_000,
+            t0,
+            caps(),
+        ).is_none());
+        assert_eq!(probe.as_ref().unwrap().sample_count, 1);
+
+        // Gap = 250ms > max_gap(200ms): must reset arming timer & sample_count back to 1
+        let a2 = make_book(100.50, 100.55, 30_250);
+        let b2 = make_book(99.95, 100.00, 30_250);
+        assert!(step_preempt_probe(
+            &mut probe,
+            signal::LegMarket { book: &a2, spec: &spec },
+            signal::LegMarket { book: &b2, spec: &spec },
+            &p,
+            30_250,
+            t0 + Duration::from_millis(250),
+            caps(),
+        ).is_none());
+        let st = probe.as_ref().unwrap();
+        assert_eq!(st.sample_count, 1);
+        assert_eq!(st.spread.armed_at_ms, Some(30_250));
+
+        // Edge vanishes: must clear armed state and reset sample_count to 0
+        let a3 = make_book(100.00, 100.05, 30_350);
+        let b3 = make_book(99.98, 100.02, 30_350);
+        assert!(step_preempt_probe(
+            &mut probe,
+            signal::LegMarket { book: &a3, spec: &spec },
+            signal::LegMarket { book: &b3, spec: &spec },
+            &p,
+            30_350,
+            t0 + Duration::from_millis(350),
+            caps(),
+        ).is_none());
+        let st = probe.as_ref().unwrap();
+        assert_eq!(st.sample_count, 0);
+        assert_eq!(st.spread.armed_at_ms, None);
+    }
+
+    #[test]
+    fn pr1_nested_probe_map_retains_active_pairs_and_clears_by_strategy() {
+        let map: std::sync::Arc<std::sync::Mutex<HashMap<String, HashMap<String, PreemptProbeState>>>> =
+            Default::default();
+        let now = Instant::now();
+        {
+            let mut g = map.lock().unwrap();
+            let s1 = g.entry("s1".to_string()).or_default();
+            s1.insert("pair_active".to_string(), PreemptProbeState {
+                spread: signal::SpreadState::default(),
+                last_seen: now,
+                sample_count: 2,
+            });
+            s1.insert("pair_dropped".to_string(), PreemptProbeState {
+                spread: signal::SpreadState::default(),
+                last_seen: now,
+                sample_count: 4,
+            });
+            let s2 = g.entry("s2".to_string()).or_default();
+            s2.insert("pair_other".to_string(), PreemptProbeState {
+                spread: signal::SpreadState::default(),
+                last_seen: now,
+                sample_count: 3,
+            });
+        }
+        // Retain only active pairs for s1
+        let active: HashSet<String> = ["pair_active".to_string()].into_iter().collect();
+        {
+            let mut g = map.lock().unwrap();
+            if let Some(m) = g.get_mut("s1") {
+                m.retain(|k, _| active.contains(k));
+            }
+            assert!(g["s1"].contains_key("pair_active"));
+            assert!(!g["s1"].contains_key("pair_dropped"));
+            assert!(g["s2"].contains_key("pair_other"));
+            // Clearing s1 leaves s2 untouched
+            g.remove("s1");
+            assert!(!g.contains_key("s1"));
+            assert!(g.contains_key("s2"));
+        }
     }
 }

@@ -486,6 +486,9 @@ pub struct RunnerDeps {
     pub stats: StrategyStatsMap,
     /// Armed spread state per instance (memory only, restart resets).
     pub states: Arc<Mutex<HashMap<String, SpreadState>>>,
+    /// Cold-path spread preempt probe states (`strategy_id -> (pair_key -> PreemptProbeState)`),
+    /// isolated from live `states` so blocked read-only probing never pollutes active execution.
+    pub preempt_probes: Arc<Mutex<HashMap<String, HashMap<String, super::spread::auto_pool::PreemptProbeState>>>>,
     /// Premium recorder (calibration): per-pair minute aggregations.
     pub recorder: RecorderState,
     /// Active open trade rounds for `strategy_records` PnL tracking.
@@ -528,6 +531,7 @@ impl RunnerDeps {
             db,
             stats,
             states: Default::default(),
+            preempt_probes: Default::default(),
             recorder: Default::default(),
             open_rounds: Default::default(),
             shutdown: ShutdownBarrier::new(),
@@ -555,6 +559,12 @@ pub(crate) fn clear_dust_state(deps: &RunnerDeps, strategy_id: &str) {
     crate::core::util::lock_recover(&deps.dust_exempt).remove(strategy_id);
     crate::core::util::lock_recover(&deps.dust_bump_tried)
         .retain(|(id, _, _), _| id != strategy_id);
+}
+
+/// Clear cold-path spread preempt probe states for `strategy_id` (called when
+/// unblocked, disabled, errored, or when the strategy actor exits).
+pub(crate) fn clear_preempt_probes(deps: &RunnerDeps, strategy_id: &str) {
+    crate::core::util::lock_recover(&deps.preempt_probes).remove(strategy_id);
 }
 
 pub(crate) struct AutoLeaseGuard {
@@ -905,6 +915,7 @@ async fn run_strategy_actor(
         if gm.get(&inst_id).copied() == Some(my_gen) {
             gm.remove(&inst_id);
             clear_dust_state(&deps, &inst_id);
+            clear_preempt_probes(&deps, &inst_id);
             deps.rotation_cache.evict(&inst_id);
             deps.exec
                 .streams
@@ -1508,6 +1519,7 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
     };
     if crate::commands::strategy::is_strategy_still_disabled(&deps.db, &inst.id, disable_epoch) {
         clear_dust_state(deps, &inst.id);
+        clear_preempt_probes(deps, &inst.id);
         deps.exec
             .streams
             .release_all_for(&format!("strategy:{}", inst.id), "策略异常停用");
