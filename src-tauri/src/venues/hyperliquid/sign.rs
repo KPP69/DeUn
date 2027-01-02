@@ -31,11 +31,11 @@ pub(crate) fn is_rate_limit_msg(msg: &str) -> bool {
 }
 
 impl HyperliquidAdapter {
-    /// The agent key, or a clear error when the account never saved
-    /// one (read-only account).
-    pub(crate) fn signing_key(&self) -> Result<(zeroize::Zeroizing<[u8; 32]>, String), VenueError> {
-        match (&self.agent_secret, &self.agent_address) {
-            (Some(secret), Some(addr)) => Ok((secret.clone(), addr.clone())),
+    /// Borrow the adapter-owned `SigningKey` and derived agent address with
+    /// zero cloning, or return a clear error for read-only accounts.
+    pub(crate) fn signer(&self) -> Result<(&k256::ecdsa::SigningKey, &str), VenueError> {
+        match (&self.signing_key, self.agent_address.as_deref()) {
+            (Some(sk), Some(addr)) => Ok((sk, addr)),
             _ => Err(VenueError::rejected(
                 "该账户未保存 Agent 钱包私钥，无法下单".to_string(),
             )),
@@ -70,8 +70,8 @@ impl HyperliquidAdapter {
         } else {
             self.check_cool()?;
         }
-        let (secret, _) = self.signing_key()?;
-        let sig = signing::sign_l1_action_with_expiry(&secret, action_mp, nonce, expires_after)
+        let (sk, _) = self.signer()?;
+        let sig = signing::sign_l1_action_with_key(sk, action_mp, nonce, expires_after)
             .map_err(VenueError::rejected)?;
         let body = serde_json::json!({
             "action": action_json,

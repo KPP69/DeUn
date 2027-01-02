@@ -276,6 +276,13 @@ impl SyncManager {
             .cloned()
     }
 
+    /// Zero-clone O(1) read of one account's live snapshot under the `live` read guard.
+    /// Keep `f` short and non-blocking (never acquire `reconcile` or `running` inside `f`).
+    pub fn with_live<R>(&self, account_id: &str, f: impl FnOnce(&AccountLive) -> R) -> Option<R> {
+        let map = crate::core::util::read_recover(&self.live);
+        map.get(account_id).map(f)
+    }
+
     pub fn is_running(&self, account_id: &str) -> bool {
         crate::core::util::lock_recover(&self.running).contains_key(account_id)
     }
@@ -413,6 +420,21 @@ mod tests {
             error: None,
             ts: 0,
         }
+    }
+
+
+    #[test]
+    fn with_live_reads_without_cloning() {
+        let m = SyncManager::new();
+        assert!(m.with_live("acc-1", |l| l.equity_usd).is_none());
+        m.live
+            .write()
+            .unwrap()
+            .insert("acc-1".to_string(), live_with_positions());
+        let equity = m.with_live("acc-1", |l| l.equity_usd);
+        let pos_count = m.with_live("acc-1", |l| l.positions.len());
+        assert_eq!(equity, Some(10000.0));
+        assert_eq!(pos_count, Some(1));
     }
 
     fn flat_live(account_id: &str, degraded: bool, ts: i64) -> AccountLive {

@@ -75,7 +75,9 @@ pub struct HyperliquidAdapter {
     /// anywhere except into the EIP-712 signature. `None` means the
     /// account is read-only: reads work, orders fail with a clear
     /// message.
-    agent_secret: Option<zeroize::Zeroizing<[u8; 32]>>,
+    /// Pre-parsed secp256k1 signing key owned directly by this adapter (zero
+    /// global cache mutex, zero key re-parsing per sign). `None` = read-only.
+    signing_key: Option<k256::ecdsa::SigningKey>,
     /// Address the agent key signs as (derived from the key).
     agent_address: Option<String>,
     /// Cached asset-index universe for order placement (meta +
@@ -134,6 +136,9 @@ impl HyperliquidAdapter {
         agent_secret: Option<zeroize::Zeroizing<[u8; 32]>>,
         sync: Arc<crate::market::sync::SyncManager>,
     ) -> Self {
+        let signing_key = agent_secret
+            .as_deref()
+            .and_then(|s| crate::venues::hyperliquid::signing::signing_key_from_secret(s).ok());
         let agent_address = agent_secret
             .as_deref()
             .and_then(|s| crate::venues::hyperliquid::signing::try_address_from_secret(s).ok());
@@ -143,7 +148,7 @@ impl HyperliquidAdapter {
             dex: dex.map(|d| d.to_string()),
             address: address.to_lowercase(),
             snapshot: Mutex::new(Snapshot::default()),
-            agent_secret,
+            signing_key,
             agent_address,
             asset_meta: Arc::new(Mutex::new(None)),
             asset_meta_refreshing: Arc::new(AtomicBool::new(false)),
@@ -195,9 +200,6 @@ impl HyperliquidAdapter {
 
 impl Drop for HyperliquidAdapter {
     fn drop(&mut self) {
-        if let Some(secret) = self.agent_secret.as_deref() {
-            signing::evict_signing_key(secret);
-        }
         self.unregister_active_adapter();
     }
 }

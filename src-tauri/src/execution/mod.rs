@@ -796,9 +796,12 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
         })?;
     if intent.reduce_only {
         if let Some(tp) = aligned_trigger_px.and_then(|d| d.to_f64()) {
-            let reference_px = deps.sync.get_live(&intent.account_id).and_then(|live| {
-                find_closing_position_mark_price(&live.positions, &symbol, &intent.side)
-            });
+            let reference_px = deps
+                .sync
+                .with_live(&intent.account_id, |live| {
+                    find_closing_position_mark_price(&live.positions, &symbol, &intent.side)
+                })
+                .flatten();
             if reference_px.is_some() {
                 let is_long = intent.side == "sell";
                 match intent.tpsl.as_deref() {
@@ -1546,7 +1549,11 @@ fn check_available_margin(
         1.0
     };
     let req_margin = qty * px / eff_lev * 1.05;
-    match exec.sync.get_live(account_id).and_then(|l| l.available_usd) {
+    match exec
+        .sync
+        .with_live(account_id, |l| l.available_usd)
+        .flatten()
+    {
         Some(a) if a >= req_margin => Ok(()),
         Some(a) => Err(format!(
             "{label}可用保证金不足（需 ${req_margin:.2}，可用 ${a:.2}）"
@@ -1984,9 +1991,12 @@ pub async fn place_position_tpsl_pair(
     sl_intent.symbol = sl_intent.symbol.trim().to_string();
     tp_intent.symbol = tp_intent.symbol.trim().to_string();
 
-    let reference_px = deps.sync.get_live(&sl_intent.account_id).and_then(|live| {
-        find_closing_position_mark_price(&live.positions, &sl_intent.symbol, &sl_intent.side)
-    });
+    let reference_px = deps
+        .sync
+        .with_live(&sl_intent.account_id, |live| {
+            find_closing_position_mark_price(&live.positions, &sl_intent.symbol, &sl_intent.side)
+        })
+        .flatten();
     hedge::validate_tpsl_pair_guardrails(&sl_intent, &tp_intent, reference_px)?;
     let adapter = deps
         .sync
@@ -2485,9 +2495,15 @@ async fn try_cleanup_zombie_submitted(
     }
     let is_flat_tpsl_cleanup = matches!(label, "撤单清理" | "撤单被拒后清理")
         && (updated.is_position_tpsl || updated.tpsl.is_some())
-        && deps.sync.get_live(account_id).is_some_and(|l| {
-            !l.positions.iter().any(|p| p.symbol.eq_ignore_ascii_case(symbol) && (!p.qty.is_finite() || p.qty.abs() > 1e-12))
-        });
+        && deps
+            .sync
+            .with_live(account_id, |l| {
+                !l.positions.iter().any(|p| {
+                    p.symbol.eq_ignore_ascii_case(symbol)
+                        && (!p.qty.is_finite() || p.qty.abs() > 1e-12)
+                })
+            })
+            .unwrap_or(false);
     let reason = if is_flat_tpsl_cleanup {
         "仓位已平，保护单已随平仓自动撤销并清理".to_string()
     } else {

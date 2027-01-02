@@ -53,116 +53,214 @@ pub enum Mp<'a> {
     Map(Vec<(&'a str, Mp<'a>)>),
 }
 
+/// Zero-heap stack buffer for Hyperliquid L1 msgpack encoding (falls back to a
+/// heap `Vec<u8>` only if an unexpectedly large batch action exceeds `N` bytes).
+pub struct MsgpackBuf<const N: usize> {
+    stack: [u8; N],
+    len: usize,
+    overflow: Option<Vec<u8>>,
+}
+
+impl<const N: usize> Default for MsgpackBuf<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> MsgpackBuf<N> {
+    pub fn new() -> Self {
+        Self {
+            stack: [0u8; N],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    pub fn push(&mut self, b: u8) {
+        if let Some(v) = &mut self.overflow {
+            v.push(b);
+            return;
+        }
+        if self.len < N {
+            self.stack[self.len] = b;
+            self.len += 1;
+        } else {
+            let mut v = Vec::with_capacity(N.saturating_mul(2).max(16));
+            v.extend_from_slice(&self.stack[..self.len]);
+            v.push(b);
+            self.overflow = Some(v);
+        }
+    }
+
+    pub fn extend_from_slice(&mut self, slice: &[u8]) {
+        if let Some(v) = &mut self.overflow {
+            v.extend_from_slice(slice);
+            return;
+        }
+        if self.len.saturating_add(slice.len()) <= N {
+            self.stack[self.len..self.len + slice.len()].copy_from_slice(slice);
+            self.len += slice.len();
+        } else {
+            let mut v = Vec::with_capacity(self.len.saturating_add(slice.len()).max(N));
+            v.extend_from_slice(&self.stack[..self.len]);
+            v.extend_from_slice(slice);
+            self.overflow = Some(v);
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.overflow {
+            Some(v) => v.as_slice(),
+            None => &self.stack[..self.len],
+        }
+    }
+
+    pub fn is_heap_backed(&self) -> bool {
+        self.overflow.is_some()
+    }
+}
+
+pub trait MsgpackSink {
+    fn push_byte(&mut self, b: u8);
+    fn push_slice(&mut self, s: &[u8]);
+}
+
+impl MsgpackSink for Vec<u8> {
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        self.push(b);
+    }
+    #[inline]
+    fn push_slice(&mut self, s: &[u8]) {
+        self.extend_from_slice(s);
+    }
+}
+
+impl<const N: usize> MsgpackSink for MsgpackBuf<N> {
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        self.push(b);
+    }
+    #[inline]
+    fn push_slice(&mut self, s: &[u8]) {
+        self.extend_from_slice(s);
+    }
+}
+
 /// Minimal msgpack encoder (spec: fixmap/fixarray/fixstr, uint
 /// 8/16/32/64, int 8/16/32/64, str8/16/32, array16/32, map16/32).
 /// Only the value kinds actions use are supported; anything else
 /// (floats, binary) is a hard error, never silently mis-encoded.
 pub fn encode_msgpack(v: &Mp, out: &mut Vec<u8>) {
+    encode_msgpack_into(v, out);
+}
+
+pub fn encode_msgpack_into<S: MsgpackSink>(v: &Mp, out: &mut S) {
     match v {
-        Mp::Nil => out.push(0xc0),
-        Mp::Bool(true) => out.push(0xc3),
-        Mp::Bool(false) => out.push(0xc2),
+        Mp::Nil => out.push_byte(0xc0),
+        Mp::Bool(true) => out.push_byte(0xc3),
+        Mp::Bool(false) => out.push_byte(0xc2),
         Mp::UInt(n) => encode_uint(*n, out),
         Mp::Int(n) => encode_int(*n, out),
         Mp::Str(s) => {
             let b = s.as_bytes();
             match b.len() {
-                0..=31 => out.push(0xa0 | b.len() as u8),
+                0..=31 => out.push_byte(0xa0 | b.len() as u8),
                 32..=255 => {
-                    out.push(0xd9);
-                    out.push(b.len() as u8);
+                    out.push_byte(0xd9);
+                    out.push_byte(b.len() as u8);
                 }
                 256..=65535 => {
-                    out.push(0xda);
-                    out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+                    out.push_byte(0xda);
+                    out.push_slice(&(b.len() as u16).to_be_bytes());
                 }
                 _ => {
-                    out.push(0xdb);
-                    out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                    out.push_byte(0xdb);
+                    out.push_slice(&(b.len() as u32).to_be_bytes());
                 }
             }
-            out.extend_from_slice(b);
+            out.push_slice(b);
         }
         Mp::Array(items) => {
             match items.len() {
-                0..=15 => out.push(0x90 | items.len() as u8),
+                0..=15 => out.push_byte(0x90 | items.len() as u8),
                 16..=65535 => {
-                    out.push(0xdc);
-                    out.extend_from_slice(&(items.len() as u16).to_be_bytes());
+                    out.push_byte(0xdc);
+                    out.push_slice(&(items.len() as u16).to_be_bytes());
                 }
                 _ => {
-                    out.push(0xdd);
-                    out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+                    out.push_byte(0xdd);
+                    out.push_slice(&(items.len() as u32).to_be_bytes());
                 }
             }
             for item in items {
-                encode_msgpack(item, out);
+                encode_msgpack_into(item, out);
             }
         }
         Mp::Map(entries) => {
             match entries.len() {
-                0..=15 => out.push(0x80 | entries.len() as u8),
+                0..=15 => out.push_byte(0x80 | entries.len() as u8),
                 16..=65535 => {
-                    out.push(0xde);
-                    out.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+                    out.push_byte(0xde);
+                    out.push_slice(&(entries.len() as u16).to_be_bytes());
                 }
                 _ => {
-                    out.push(0xdf);
-                    out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+                    out.push_byte(0xdf);
+                    out.push_slice(&(entries.len() as u32).to_be_bytes());
                 }
             }
             for (k, val) in entries {
-                encode_msgpack(&Mp::Str(k), out);
-                encode_msgpack(val, out);
+                encode_msgpack_into(&Mp::Str(k), out);
+                encode_msgpack_into(val, out);
             }
         }
     }
 }
 
-fn encode_uint(n: u64, out: &mut Vec<u8>) {
+fn encode_uint<S: MsgpackSink>(n: u64, out: &mut S) {
     match n {
-        0..=127 => out.push(n as u8),
+        0..=127 => out.push_byte(n as u8),
         128..=255 => {
-            out.push(0xcc);
-            out.push(n as u8);
+            out.push_byte(0xcc);
+            out.push_byte(n as u8);
         }
         256..=65535 => {
-            out.push(0xcd);
-            out.extend_from_slice(&(n as u16).to_be_bytes());
+            out.push_byte(0xcd);
+            out.push_slice(&(n as u16).to_be_bytes());
         }
         65536..=4_294_967_295 => {
-            out.push(0xce);
-            out.extend_from_slice(&(n as u32).to_be_bytes());
+            out.push_byte(0xce);
+            out.push_slice(&(n as u32).to_be_bytes());
         }
         _ => {
-            out.push(0xcf);
-            out.extend_from_slice(&n.to_be_bytes());
+            out.push_byte(0xcf);
+            out.push_slice(&n.to_be_bytes());
         }
     }
 }
 
-fn encode_int(n: i64, out: &mut Vec<u8>) {
+fn encode_int<S: MsgpackSink>(n: i64, out: &mut S) {
     if n >= 0 {
         encode_uint(n as u64, out);
         return;
     }
     match n {
-        -32..=-1 => out.push(0xe0 | (n + 32) as u8),
+        -32..=-1 => out.push_byte(0xe0 | (n + 32) as u8),
         -128..=-33 => {
-            out.push(0xd0);
-            out.push(n as u8);
+            out.push_byte(0xd0);
+            out.push_byte(n as u8);
         }
         -32768..=-129 => {
-            out.push(0xd1);
-            out.extend_from_slice(&(n as i16).to_be_bytes());
+            out.push_byte(0xd1);
+            out.push_slice(&(n as i16).to_be_bytes());
         }
         -2_147_483_648..=-32_769 => {
-            out.push(0xd2);
-            out.extend_from_slice(&(n as i32).to_be_bytes());
+            out.push_byte(0xd2);
+            out.push_slice(&(n as i32).to_be_bytes());
         }
         _ => {
-            out.push(0xd3);
-            out.extend_from_slice(&n.to_be_bytes());
+            out.push_byte(0xd3);
+            out.push_slice(&n.to_be_bytes());
         }
     }
 }
@@ -182,15 +280,15 @@ pub fn action_hash(action: &Mp, nonce: u64) -> [u8; 32] {
 }
 
 pub fn action_hash_with_expiry(action: &Mp, nonce: u64, expires_after: Option<u64>) -> [u8; 32] {
-    let mut data = Vec::new();
-    encode_msgpack(action, &mut data);
+    let mut data = MsgpackBuf::<1024>::new();
+    encode_msgpack_into(action, &mut data);
     data.extend_from_slice(&nonce.to_be_bytes());
     data.push(0x00);
     if let Some(exp) = expires_after {
         data.push(0x00);
         data.extend_from_slice(&exp.to_be_bytes());
     }
-    keccak256(&data)
+    keccak256(data.as_slice())
 }
 
 static DOMAIN_SEP: OnceLock<[u8; 32]> = OnceLock::new();
@@ -247,50 +345,21 @@ pub struct HlSignature {
     pub v: u8,
 }
 
-/// Sign an L1 action with an agent private key. Deterministic
-/// (RFC 6979) ECDSA, so the same key + action + nonce always yields
-/// the same signature — the golden-vector tests rely on that.
-static SIGNING_KEY_CACHE: OnceLock<Mutex<HashMap<[u8; 32], SigningKey>>> = OnceLock::new();
-
-fn cached_signing_key(secret: &[u8; 32]) -> Result<SigningKey, String> {
-    let key_id = keccak256(secret);
-    let cache = SIGNING_KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    {
-        let map = crate::core::util::lock_recover(cache);
-        if let Some(sk) = map.get(&key_id) {
-            return Ok(sk.clone());
-        }
-    }
-    let sk = SigningKey::from_bytes((&secret[..]).into())
-        .map_err(|_| "Agent 钱包私钥格式不正确".to_string())?;
-    let mut map = crate::core::util::lock_recover(cache);
-    if map.len() >= 64 {
-        map.clear();
-    }
-    map.insert(key_id, sk.clone());
-    Ok(sk)
+/// Parse a validated secp256k1 `SigningKey` directly from a 32-byte agent secret.
+/// Adapters own the parsed `SigningKey` directly (zero global mutex cache).
+pub fn signing_key_from_secret(secret: &[u8; 32]) -> Result<SigningKey, String> {
+    SigningKey::from_bytes((&secret[..]).into())
+        .map_err(|_| "Agent 钱包私钥格式不正确".to_string())
 }
 
-/// Remove a specific agent key from `SIGNING_KEY_CACHE` when its adapter drops
-/// (e.g., on account deletion or key rotation) so retired keys do not linger.
-pub fn evict_signing_key(secret: &[u8; 32]) {
-    if let Some(cache) = SIGNING_KEY_CACHE.get() {
-        let key_id = keccak256(secret);
-        crate::core::util::lock_recover(cache).remove(&key_id);
-    }
-}
-
-pub fn sign_l1_action(secret: &[u8; 32], action: &Mp, nonce: u64) -> Result<HlSignature, String> {
-    sign_l1_action_with_expiry(secret, action, nonce, None)
-}
-
-pub fn sign_l1_action_with_expiry(
-    secret: &[u8; 32],
+/// Sign an L1 action directly with an adapter-owned `SigningKey` (zero global
+/// mutex lookup, zero key re-parsing, zero-heap stack msgpack encoding).
+pub fn sign_l1_action_with_key(
+    sk: &SigningKey,
     action: &Mp,
     nonce: u64,
     expires_after: Option<u64>,
 ) -> Result<HlSignature, String> {
-    let sk = cached_signing_key(secret)?;
     let digest = l1_digest(action_hash_with_expiry(action, nonce, expires_after));
     let (sig, recid) = sk
         .sign_prehash_recoverable(&digest)
@@ -301,6 +370,23 @@ pub fn sign_l1_action_with_expiry(
         s: format!("0x{}", hex::encode(&b[32..])),
         v: recid.to_byte() + 27,
     })
+}
+
+/// Sign an L1 action with an agent private key. Deterministic
+/// (RFC 6979) ECDSA, so the same key + action + nonce always yields
+/// the same signature — the golden-vector tests rely on that.
+pub fn sign_l1_action(secret: &[u8; 32], action: &Mp, nonce: u64) -> Result<HlSignature, String> {
+    sign_l1_action_with_expiry(secret, action, nonce, None)
+}
+
+pub fn sign_l1_action_with_expiry(
+    secret: &[u8; 32],
+    action: &Mp,
+    nonce: u64,
+    expires_after: Option<u64>,
+) -> Result<HlSignature, String> {
+    let sk = signing_key_from_secret(secret)?;
+    sign_l1_action_with_key(&sk, action, nonce, expires_after)
 }
 
 /// One globally shared, strictly increasing nonce per signing
@@ -384,6 +470,33 @@ mod tests {
     }
 
     const NONCE: u64 = 1_700_000_000_000;
+
+    #[test]
+    fn msgpack_buf_zero_heap_and_overflow_fallback() {
+        let mut stack_buf = MsgpackBuf::<1024>::new();
+        encode_msgpack_into(&order_action(), &mut stack_buf);
+        assert!(!stack_buf.is_heap_backed());
+
+        let mut vec_buf = Vec::new();
+        encode_msgpack(&order_action(), &mut vec_buf);
+        assert_eq!(stack_buf.as_slice(), vec_buf.as_slice());
+
+        let mut tiny_buf = MsgpackBuf::<8>::new();
+        encode_msgpack_into(&order_action(), &mut tiny_buf);
+        assert!(tiny_buf.is_heap_backed());
+        assert_eq!(tiny_buf.as_slice(), vec_buf.as_slice());
+    }
+
+    #[test]
+    fn sign_l1_action_with_owned_key_matches_secret_wrapper() {
+        let secret = test_secret();
+        let sk = signing_key_from_secret(&secret).expect("valid key");
+        let sig_a = sign_l1_action(&secret, &order_action(), NONCE).expect("wrapper");
+        let sig_b =
+            sign_l1_action_with_key(&sk, &order_action(), NONCE, None).expect("owned key");
+        assert_eq!(sig_a, sig_b);
+    }
+
 
     /// The order action from the golden-vector run, in SDK key order.
     fn order_action<'a>() -> Mp<'a> {

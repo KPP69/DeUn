@@ -226,7 +226,7 @@ pub async fn connect_ws_with_proxy(
             if tls {
                 let rem = remaining_budget(deadline, "TLS 握手")?;
                 let tls_stream =
-                    tokio::time::timeout(rem, tls_wrap(BufReader::new(tcp), &host))
+                    tokio::time::timeout(rem, tls_wrap(tcp, &host))
                         .await
                         .map_err(|_| "TLS 握手超时".to_string())??;
                 Box::new(tls_stream)

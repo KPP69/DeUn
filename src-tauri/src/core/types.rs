@@ -42,6 +42,190 @@ pub struct OrderRequest {
     pub expires_after_ms: Option<i64>,
 }
 
+/// Tick-aligned, finite, strictly positive order price.
+///
+/// The inner `f64` is private so callers cannot forge an unaligned price; all
+/// values pass through `rust_decimal` alignment (`crate::core::precision`).
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct AlignedPrice(f64);
+
+impl AlignedPrice {
+    /// Align `raw` to `tick` according to `is_buy` and `order_type` (`"ioc"` /
+    /// `"market"` use aggressive taker rounding; passive orders round favorably).
+    pub fn align(raw: f64, tick: f64, is_buy: bool, order_type: &str) -> Result<Self, String> {
+        use rust_decimal::prelude::ToPrimitive;
+        if !raw.is_finite() || raw <= 0.0 {
+            return Err("价格必须为正数".to_string());
+        }
+        if !tick.is_finite() || tick < 0.0 {
+            return Err("价格步长无效".to_string());
+        }
+        let d_px = crate::core::precision::to_decimal(raw);
+        let d_tick = crate::core::precision::to_decimal(tick);
+        let aligned = if d_tick > rust_decimal::Decimal::ZERO {
+            crate::core::precision::align_price_for_order_type(d_px, d_tick, is_buy, order_type)
+        } else {
+            d_px
+        };
+        let out = aligned
+            .to_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or_else(|| "对齐后的价格无效或归零".to_string())?;
+        Ok(Self(out))
+    }
+
+    /// Validate that `raw` is already an exact multiple of `tick`.
+    pub fn from_aligned(raw: f64, tick: f64) -> Result<Self, String> {
+        if !raw.is_finite() || raw <= 0.0 {
+            return Err("价格必须为正数".to_string());
+        }
+        if !tick.is_finite() || tick < 0.0 {
+            return Err("价格步长无效".to_string());
+        }
+        let d_px = crate::core::precision::to_decimal(raw);
+        let d_tick = crate::core::precision::to_decimal(tick);
+        if d_tick > rust_decimal::Decimal::ZERO && !crate::core::precision::is_aligned(d_px, d_tick)
+        {
+            return Err(format!("价格 {raw} 未按步长 {tick} 对齐"));
+        }
+        Ok(Self(raw))
+    }
+
+    #[inline]
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+/// Step-aligned, finite, strictly positive order quantity.
+///
+/// The inner `f64` is private so callers cannot construct an unaligned size.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct AlignedQty(f64);
+
+impl AlignedQty {
+    /// Floor `raw` down to a whole multiple of `step`.
+    pub fn align(raw: f64, step: f64) -> Result<Self, String> {
+        use rust_decimal::prelude::ToPrimitive;
+        if !raw.is_finite() || raw <= 0.0 {
+            return Err("下单数量必须为正数".to_string());
+        }
+        if !step.is_finite() || step < 0.0 {
+            return Err("数量步长无效".to_string());
+        }
+        let d_qty = crate::core::precision::to_decimal(raw);
+        let d_step = crate::core::precision::to_decimal(step);
+        let aligned = if d_step > rust_decimal::Decimal::ZERO {
+            crate::core::precision::align_down(d_qty, d_step)
+        } else {
+            d_qty
+        };
+        let out = aligned
+            .to_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or_else(|| "对齐后的数量无效或归零".to_string())?;
+        Ok(Self(out))
+    }
+
+    /// Validate that `raw` is already an exact multiple of `step`.
+    pub fn from_aligned(raw: f64, step: f64) -> Result<Self, String> {
+        if !raw.is_finite() || raw <= 0.0 {
+            return Err("下单数量必须为正数".to_string());
+        }
+        if !step.is_finite() || step < 0.0 {
+            return Err("数量步长无效".to_string());
+        }
+        let d_qty = crate::core::precision::to_decimal(raw);
+        let d_step = crate::core::precision::to_decimal(step);
+        if d_step > rust_decimal::Decimal::ZERO && !crate::core::precision::is_aligned(d_qty, d_step)
+        {
+            return Err(format!("数量 {raw} 未按步长 {step} 对齐"));
+        }
+        Ok(Self(raw))
+    }
+
+    #[inline]
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+/// Wire-ready `OrderRequest` whose `quantity` and `price` are guaranteed by
+/// construction to hold validated `AlignedQty` / `AlignedPrice` invariants.
+#[derive(Clone, Debug)]
+pub struct AlignedOrderRequest {
+    inner: OrderRequest,
+    quantity: AlignedQty,
+    price: Option<AlignedPrice>,
+}
+
+impl AlignedOrderRequest {
+    /// Construct an `AlignedOrderRequest` from an `OrderRequest` plus validated
+    /// `AlignedQty` and optional `AlignedPrice`, synchronizing the inner fields.
+    pub fn new(
+        mut inner: OrderRequest,
+        quantity: AlignedQty,
+        price: Option<AlignedPrice>,
+    ) -> Self {
+        inner.quantity = quantity.get();
+        inner.price = price.map(AlignedPrice::get);
+        Self {
+            inner,
+            quantity,
+            price,
+        }
+    }
+
+    /// Derive a new IOC `AlignedOrderRequest` by applying directional slippage
+    /// (`+slippage_bps` for buy, `-slippage_bps` for sell) and re-aligning onto
+    /// `tick` with `"ioc"` taker rounding so slipped orders never go off-tick.
+    pub fn with_ioc_slippage(&self, slippage_bps: f64, tick: f64) -> Result<Self, String> {
+        if !slippage_bps.is_finite() || !(0.0..10_000.0).contains(&slippage_bps) {
+            return Err("IOC 滑点参数无效".to_string());
+        }
+        let base_px = self
+            .price
+            .ok_or_else(|| "IOC 滑点调整需要基准价格".to_string())?
+            .get();
+        let is_buy = self.inner.side.eq_ignore_ascii_case("buy");
+        let factor = if is_buy {
+            1.0 + slippage_bps / 10_000.0
+        } else {
+            1.0 - slippage_bps / 10_000.0
+        };
+        let slipped_raw = base_px * factor;
+        let aligned_px = AlignedPrice::align(slipped_raw, tick, is_buy, "ioc")?;
+        let mut next = self.inner.clone();
+        next.order_type = "ioc".to_string();
+        next.price = Some(aligned_px.get());
+        Ok(Self {
+            inner: next,
+            quantity: self.quantity,
+            price: Some(aligned_px),
+        })
+    }
+
+    #[inline]
+    pub fn quantity(&self) -> AlignedQty {
+        self.quantity
+    }
+
+    #[inline]
+    pub fn price(&self) -> Option<AlignedPrice> {
+        self.price
+    }
+
+    #[inline]
+    pub fn as_request(&self) -> &OrderRequest {
+        &self.inner
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> OrderRequest {
+        self.inner
+    }
+}
+
 /// The `place_order` command's input, exactly as the Trading page sends
 /// it (`src/lib/tauri.ts` `placeOrder`). The `rename_all` is load-bearing:
 /// without it serde expects snake_case (`account_id`, `order_type`) while
@@ -901,4 +1085,53 @@ mod tests {
             "filled_quantity checked_add overflow must return Err"
         );
     }
+    #[test]
+    fn aligned_price_qty_and_ioc_slippage_enforce_tick_step_invariants() {
+        let buy_px = AlignedPrice::align(100.37, 0.5, true, "limit").expect("buy limit");
+        assert_eq!(buy_px.get(), 100.0);
+        let sell_px = AlignedPrice::align(100.37, 0.5, false, "limit").expect("sell limit");
+        assert_eq!(sell_px.get(), 100.5);
+        assert!(AlignedPrice::from_aligned(100.37, 0.5).is_err());
+        assert!(AlignedPrice::from_aligned(100.5, 0.5).is_ok());
+
+        let qty = AlignedQty::align(1.29, 0.25).expect("floor step");
+        assert_eq!(qty.get(), 1.25);
+        assert!(AlignedQty::from_aligned(1.29, 0.25).is_err());
+        assert!(AlignedQty::align(0.0, 0.25).is_err());
+
+        let base_req = OrderRequest {
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            quantity: 999.0,
+            price: Some(999.0),
+            client_order_id: Some("cloid-1".to_string()),
+            reduce_only: false,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+            trigger_slippage_bps: None,
+            expires_after_ms: None,
+        };
+        let aligned = AlignedOrderRequest::new(base_req, qty, Some(buy_px));
+        assert_eq!(aligned.as_request().quantity, 1.25);
+        assert_eq!(aligned.as_request().price, Some(100.0));
+
+        // 50 bps buy slippage on 100.0 => 100.50, tick 0.25 => 100.50
+        let ioc_buy = aligned.with_ioc_slippage(50.0, 0.25).expect("ioc buy");
+        assert_eq!(ioc_buy.as_request().order_type, "ioc");
+        assert_eq!(ioc_buy.price().map(AlignedPrice::get), Some(100.5));
+
+        // Sell side: 100.5 * (1 - 0.005) = 99.9975, taker sell rounds DOWN to 99.75 on tick 0.25
+        let mut sell_req = aligned.into_inner();
+        sell_req.side = "sell".to_string();
+        let aligned_sell = AlignedOrderRequest::new(sell_req, qty, Some(sell_px));
+        let ioc_sell = aligned_sell.with_ioc_slippage(50.0, 0.25).expect("ioc sell");
+        assert_eq!(ioc_sell.price().map(AlignedPrice::get), Some(99.75));
+        assert!(aligned_sell.with_ioc_slippage(-1.0, 0.25).is_err());
+    }
+
 }

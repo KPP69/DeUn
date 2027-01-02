@@ -996,7 +996,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
-        let (_secret, agent_addr) = self.signing_key()?;
+        let (_, agent_addr) = self.signer()?;
         let (asset, sz_decimals) = self
             .resolve_asset_with_decimals(&req.symbol, req.reduce_only)
             .await?;
@@ -1079,7 +1079,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             };
             OrderTypeWire::Limit(tif)
         };
-        let nonce = NonceAllocator::next(&agent_addr);
+        let nonce = NonceAllocator::next(agent_addr);
         let (action_mp, action_json) = build_order_action(
             asset,
             req.side == "buy",
@@ -1170,7 +1170,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         order_id: &str,
         symbol: &str,
     ) -> VenueResult<()> {
-        let (_secret, agent_addr) = self.signing_key()?;
+        let (_, agent_addr) = self.signer()?;
         let asset = self.resolve_asset(symbol, true).await?;
         let normalized_cloid: String;
         // Hyperliquid fast-cancel (`f: true`) is strictly for non-trigger orders;
@@ -1195,7 +1195,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
                 cancel_action_json_with_fast(asset, oid, use_fast_cancel),
             )
         };
-        let nonce = NonceAllocator::next(&agent_addr);
+        let nonce = NonceAllocator::next(agent_addr);
         let v = self
             .post_exchange(action_json, &action_mp, nonce, true)
             .await?;
@@ -1265,11 +1265,11 @@ impl ExchangeAdapter for HyperliquidAdapter {
         if leverage == 0 {
             return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));
         }
-        let (_secret, agent_addr) = self.signing_key()?;
+        let (_, agent_addr) = self.signer()?;
         let (asset, _sz_dec, only_isolated) = self.resolve_asset_info(symbol).await?;
         // N36: main-dex `onlyIsolated` coins and HIP-3 builder dexes must send `isCross: false`.
         let is_cross = !only_isolated;
-        let nonce = NonceAllocator::next(&agent_addr);
+        let nonce = NonceAllocator::next(agent_addr);
         let action_mp = update_leverage_action_mp(asset, is_cross, leverage);
         let action_json = update_leverage_action_json(asset, is_cross, leverage);
         let v = self
@@ -1307,9 +1307,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
         if ntli == 0 {
             return Ok(());
         }
-        let (_secret, agent_addr) = self.signing_key()?;
+        let (_, agent_addr) = self.signer()?;
         let asset = self.resolve_asset(symbol, ntli > 0).await?;
-        let nonce = NonceAllocator::next(&agent_addr);
+        let nonce = NonceAllocator::next(agent_addr);
         let action_mp = update_isolated_margin_action_mp(asset, is_buy, ntli);
         let action_json = update_isolated_margin_action_json(asset, is_buy, ntli);
         let v = self
